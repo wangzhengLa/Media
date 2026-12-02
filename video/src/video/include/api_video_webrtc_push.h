@@ -2,10 +2,8 @@
 #define API_VIDEO_WEBRTC_PUSH_H_
 
 #include <atomic>
-#include <condition_variable>
 #include <memory>
 #include <mutex>
-#include <queue>
 #include <string>
 #include <thread>
 #include <vector>
@@ -18,6 +16,7 @@
 #include "resampler.h"
 #include "g711_encoder.h"
 #include "audio_processor.h"
+#include "mongoose.h"
 
 // ringbuffer.h defines a `min` macro that breaks C++ STL headers, so we
 // only forward-declare the type here and include the real header in the .cpp
@@ -63,6 +62,17 @@ namespace ecovacs
         int32_t StopPush();
         bool PushStarted() const { return push_started_.load(std::memory_order_acquire); }
 
+        // Two-way audio call control.  PeerConnection / ICE / DTLS / video are
+        // NOT touched: only the audio payload is turned on/off.
+        //   StartPush() enters video-only mode (no audio capture, no AEC, no
+        //   CPU spent on the uplink; the browser receives a silent audio track
+        //   because ExternalAudioEncoder emits silence when its queue is empty).
+        //   StartAudioCall() turns on uplink capture + downlink playback.
+        //   StopAudioCall()  turns them off again (back to video-only).
+        int32_t StartAudioCall();
+        void StopAudioCall();
+        bool AudioCallRunning() const { return audio_call_enabled_.load(std::memory_order_acquire); }
+
         void SetConfig(const WebrtcConfig& config) { config_ = config; }
         const WebrtcConfig& GetConfig() const { return config_; }
 
@@ -100,6 +110,10 @@ namespace ecovacs
         // IWebrtcViewerListener: log viewer connect / disconnect.
         void OnViewerConnected(const std::string& peer_id) override;
         void OnViewerDisconnected(const std::string& peer_id) override;
+        // IWebrtcViewerListener: aggregated two-way audio state.  The ump
+        // layer decides this from each viewer's SDP audio direction; here we
+        // just start/stop the local audio pipeline accordingly.
+        void OnAudioCallStateChanged(bool enable) override;
 
         // IWebrtcAudioReceiver: remote (browser -> device) audio frame.
         // Mixes all viewers' PCM and pushes the result to the audio module.
@@ -140,8 +154,25 @@ namespace ecovacs
         void VideoRecvSaveFrame(const std::string& peer_id,
                                 const uint8_t* data, size_t size, bool keyframe);
 
+        // ---- Audio-module TCP helpers (used by RecvAudioThread) ----
+        // Mongoose event handler (static, dispatches to AudioModuleEvHandler).
+        static void AudioModuleMgHandler(struct mg_connection* nc, int ev,
+                                         void* ev_data);
+        // Instance-level event handler for the audio-module connection.
+        void AudioModuleEvHandler(struct mg_connection* nc, int ev, void* ev_data);
+        // Send all queued PCM frames to the audio module (called from MG_EV_POLL).
+        void DrainAudioQueueToMongoose(struct mg_connection* nc);
+        // Drop all but the latest queued frame.  Used after a send stall so
+        // we don't dump ~100ms of stale PCM at once when the link recovers.
+        void DrainAudioQueueToLatest();
+
+        // H.264 frame ring between the encoder (producer) and send_thread_
+        // (consumer).  5 slots ~= 167 ms @ 30 fps: enough to absorb scheduling
+        // jitter while capping worst-case latency.  When full the oldest frame
+        // is dropped (real-time video prefers freshness over completeness).
+        static constexpr int kH264QueueSize = 5;
         TIntelliBufHndl h264_buf_hndl_ = {};
-        TH264Buffer h264_buf_[30];
+        TH264Buffer h264_buf_[kH264QueueSize];
 
         std::mutex api_lock_;
         std::atomic<bool> push_started_{false};
@@ -171,19 +202,74 @@ namespace ecovacs
         std::mutex audio_mutex_;
         std::atomic<bool> audio_quit_{false};
         std::atomic<bool> audio_running_{false};
+        // Two-way-call gate.  When false (video-only), uplink AudioStart() is
+        // not running and OnAudioFrame() drops received PCM.  Set by
+        // StartAudioCall() / cleared by StopAudioCall().
+        std::atomic<bool> audio_call_enabled_{false};
+
+        // ---- Async two-way-call control ----
+        // OnAudioCallStateChanged() runs on the ump signaling thread, which
+        // must NOT block on AudioStart()/AudioStop() (ALSA open/close takes
+        // tens-hundreds of ms and would delay the SDP answer).  The signaling
+        // thread only sets audio_call_target_ and wakes the control thread;
+        // the actual StartAudioCall()/StopAudioCall() runs here, serialized.
+        std::thread audio_ctrl_thread_;
+        std::mutex audio_ctrl_mu_;
+        std::condition_variable audio_ctrl_cv_;
+        std::atomic<bool> audio_call_target_{false};  // desired call state
+        std::atomic<bool> audio_ctrl_quit_{false};
+        void AudioCtrlThreadFunc();
 
         // ---- Receive-side members (browser -> device) ----
-        // PCM queue between MixThread (producer) and RecvAudioThread
-        // (consumer).  Bounded: oldest frame is dropped when full so real
-        // time audio never stalls MixThread on a slow audio module.
-        struct PcmFrame { std::vector<int16_t> samples; };
-        static constexpr size_t kPcmQueueMax = 10;  // ~100ms @ 10ms/frame
-        std::queue<PcmFrame> recv_audio_q_;
-        std::mutex recv_audio_q_mu_;
-        std::condition_variable recv_audio_q_cv_;
+        // PCM ring buffer between MixThread (producer) and RecvAudioThread
+        // (consumer).  SPSC lock-free (no mutex).  Fixed frame size because
+        // ump's AudioMixer always outputs 480 samples @ 48kHz mono.
+        // The producer only touches write_pos (ringbuffer_put); when full the
+        // newest frame is dropped.  The consumer owns read_pos (ringbuffer_get)
+        // and is the only thread allowed to discard old frames.  The 4 KB buffer
+        // caps lag at ~40 ms; stale frames are cleared on disconnect by
+        // DrainAudioQueueToLatest().
+        static constexpr size_t kPcmFrameSamples = 480;          // 10ms @ 48kHz
+        static constexpr size_t kPcmFrameBytes = kPcmFrameSamples * sizeof(int16_t);  // 960
+        // Ring buffer size must be a power of 2 (ringbuffer.c requirement).
+        // 4 KB holds ~4 frames (~40ms of buffering): enough to absorb jitter
+        // without introducing a perceptible lag when the consumer stalls.
+        static constexpr unsigned int kPcmRingBufferSize = 4 * 1024;
+        struct ringbuffer* recv_audio_rb_ = nullptr;
+        // Audio-module TCP connection parameters.
+        static constexpr const char* kAudioModuleHost = "127.0.0.1";
+        static constexpr int kAudioModulePort = 8888;
+        static constexpr int kReconnectBackoffMs = 300; // delay after send/connect failure
+        static constexpr const char* kAudioModuleHeader =
+            "{\"format\":\"pcm\",\"audio_type\":1,\"rate\":48000,"
+            "\"bits_depth\":16,\"channel\":1,\"endian\":0,\"sign\":1,"
+            "\"float\":0,\"cli_type\":\"call\"}\n";
         std::thread recv_audio_thread_;
-        // TCP socket to the audio module (owned by RecvAudioThread only).
-        int recv_audio_sock_ = -1;
+        // Mongoose event manager + connection to the audio module.
+        // All mg_* calls run in RecvAudioThread (single-threaded constraint).
+        struct mg_mgr recv_audio_mgr_;
+        struct mg_connection* recv_audio_conn_ = nullptr;
+        // Connection state machine for the audio-module link.
+        enum class AudioConnState { kDisconnected, kConnecting, kHandshake, kReady };
+        AudioConnState recv_audio_state_ = AudioConnState::kDisconnected;
+        // High-water mark for mongoose send buffer (~4 frames of 48kHz mono PCM).
+        // Stop draining the queue once the unsent backlog exceeds this to avoid
+        // unbounded growth when the audio module is slow to recv.
+        static constexpr size_t kSendMbufHighWater = 4 * 1024;  // ~42 ms @ 10ms/frame
+        // Single timeout for all link phases (connect / handshake / send-stall).
+        // 500 ms: long enough to absorb transient loops back delays, short
+        // enough to reconnect before the user notices a gap.
+        static constexpr int kAudioLinkTimeoutMs = 500;
+        // Timestamp for the currently-active phase.  The state machine is
+        // strictly sequential (kConnecting -> kHandshake -> kReady), so only
+        // one phase uses this at a time:
+        //   kConnecting : set on entry, checked for connect timeout
+        //   kHandshake  : set on entry, checked for handshake timeout
+        //   kReady      : set when send_mbuf first stays non-empty (stall),
+        //                 reset when it drains; checked for send-stall timeout
+        std::chrono::steady_clock::time_point recv_audio_state_since_{};
+        // Backoff timestamp (steady_clock) before the next reconnect attempt.
+        std::chrono::steady_clock::time_point recv_audio_next_reconnect_{};
         // Video: per-peer file handles for saving H.264 bitstreams.
         std::mutex recv_video_mu_;
         std::unordered_map<std::string, FILE*> recv_video_files_;

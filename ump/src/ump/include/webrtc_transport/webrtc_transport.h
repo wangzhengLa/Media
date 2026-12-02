@@ -49,6 +49,13 @@ namespace ecovacs
         virtual ~IWebrtcViewerListener() = default;
         virtual void OnViewerConnected(const std::string& peer_id) = 0;
         virtual void OnViewerDisconnected(const std::string& peer_id) = 0;
+        // Aggregated two-way audio requirement across all connected viewers.
+        //   enable = true : at least one viewer offered an audio m-line with
+        //                   direction sendrecv -> start device mic capture.
+        //   enable = false: no viewer wants bidirectional audio -> stop
+        //                   capture (the audio track keeps sending silence).
+        // The PeerConnection is NOT touched; only the audio payload toggles.
+        virtual void OnAudioCallStateChanged(bool enable) = 0;
     };
 
     // Audio frame receiver (browser -> device).

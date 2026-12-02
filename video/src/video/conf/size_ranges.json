@@ -1,0 +1,84 @@
+{
+  "objects": {
+    "trash_can": {
+      "max_size": 45,
+      "min_size": 10,
+      "description": "垃圾桶宽度约 10~45cm"
+    },
+    "cloth": {
+      "max_size": 90,
+      "min_size": 5,
+      "description": "布类宽度通常在 5~90cm"
+    },
+    "rug": {
+      "max_size": 440,
+      "min_size": 20,
+      "description": "地毯长度通常在 20~440cm"
+    },
+    "Shoes": {
+      "max_size": 50,
+      "min_size": 5,
+      "description": "鞋子长度通常在 5~50cm"
+    },
+    "Wire": {
+      "max_size": 200,
+      "min_size": 1,
+      "description": "电线长度通常在1~200cm"
+    },
+    "rail": {
+      "max_size": 200,
+      "min_size": 10,
+      "description": "滑轨长度通常在 10~200cm"
+    },
+    "wheels": {
+      "max_size": 25,
+      "min_size": 1,
+      "description": "轮子宽度通常在 1~25cm"
+    },
+    "seat_base": {
+      "max_size": 100,
+      "min_size": 5,
+      "description": "座底长度一般在 5~110cm"
+    },
+    "scales": {
+      "max_size": 40,
+      "min_size": 15,
+      "description": "体重秤通常在 15~40cm"
+    },
+    "sandbasin": {
+      "max_size": 60,
+      "min_size": 20,
+      "description": "猫砂盆通常在 20~60cm"
+    },
+    "bei_bowl": {
+      "max_size": 30,
+      "min_size": 5,
+      "description": "杯状碗尺寸通常在 5~20cm"
+    },
+    "wan_bowl": {
+      "max_size": 40,
+      "min_size": 8,
+      "description": "碗状碗尺寸通常在 5~40cm"
+    },
+    "big_shack": {
+      "max_size": 150,
+      "min_size": 40,
+      "description": "大窝棚常见尺寸在40~150cm"
+    },
+    "sml_shack": {
+      "max_size": 100,
+      "min_size": 20,
+      "description": "小窝棚常见尺寸在20~100cm"
+    },
+    "shit": {
+      "max_size": 25,
+      "min_size": 1,
+      "description": "粪便常见尺寸在 1~25cm"
+    }
+  },
+  "default": {
+    "max_size": 200,
+    "min_size": 1,
+    "description": "未知类别的默认尺寸范围"
+  }
+}

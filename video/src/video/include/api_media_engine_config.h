@@ -82,6 +82,9 @@ namespace ecovacs
             AiDispatcherConfig ai_dispatcher_cfg_;
 
             Mp4RecoderConfig mp4_recoder_cfg_;
+
+            // AI 模型配置文件路径（models.json），默认 /etc/conf/models.json
+            std::string ai_models_json_;
         };
 
     } // namespace ConfigModule

@@ -149,6 +149,7 @@ namespace ecovacs
             std::lock_guard<std::mutex> guard(api_lock_);
             encodeThread_ = std::thread([this]
                                         {
+                video_common::SetThreadName("venc");
                 while (EncodeProcess())
                 {
                     IntelliUtilSleep(5 * 1000);

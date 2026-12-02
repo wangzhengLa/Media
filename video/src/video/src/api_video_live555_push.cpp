@@ -148,6 +148,7 @@ namespace ecovacs
         {
             std::lock_guard<std::mutex> guard(api_lock_);
             pushThread_ = std::thread([this] {
+                video_common::SetThreadName("live_v");
                 const uint32_t KSleepMs = 5;
                 while (PushProcess()) {
                     IntelliUtilSleepMs(KSleepMs);
@@ -538,6 +539,7 @@ namespace ecovacs
 
         std::lock_guard<std::mutex> guard(audio_mutex_);
         audio_thread_ = std::thread([this] {
+            video_common::SetThreadName("live_a");
             ump_info("audio: AudioPushProcess thread started\n");
             while (AudioPushProcess()) {
                 IntelliUtilSleepMs(2);

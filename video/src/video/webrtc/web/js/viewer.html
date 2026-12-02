@@ -11,6 +11,7 @@
   input, button { font-size:16px; padding:6px 10px; }
   button { margin-left:8px; cursor:pointer; }
   button.active { background:#2a7; color:#fff; border-color:#2a7; }
+  button:disabled { opacity:0.4; cursor:not-allowed; }
 </style>
 </head>
 <body>
@@ -39,8 +40,11 @@ roomInput.value = params.get('room') || 'room1';
 let ws = null;
 let pc = null;
 let localStream = null;   // tracks from getUserMedia, must be stop()'d on teardown
+let audioTransceiver = null; // the audio transceiver (reused across mode switches)
 let running = false;
+let renegotiating = false;  // guard against rapid double-click / overlapping offers
 let currentMode = null;   // null | 'recv' | 'call'
+let switching = false;    // guards switchMode re-entry during getUserMedia await
 let sessionGen = 0;       // bumped on every stop/cleanup; stale callbacks check this
 let reconnectTimer = null;
 let pcReconnectTimer = null;
@@ -79,6 +83,7 @@ function teardownPc() {
     localStream.getTracks().forEach((t) => t.stop());
     localStream = null;
   }
+  audioTransceiver = null;
   videoEl.srcObject = null;
   audioEl.srcObject = null;
 }
@@ -193,7 +198,9 @@ async function startOffer(mode, g) {
 
     if (stream) {
       localStream = stream;
-      stream.getAudioTracks().forEach((track) => myPc.addTrack(track, stream));
+      const audioTracks = stream.getAudioTracks();
+      const sender = myPc.addTrack(audioTracks[0], stream);
+      audioTransceiver = myPc.getTransceivers().find((t) => t.sender === sender) || null;
       myPc.addTransceiver('video', { direction: 'recvonly' });
       log('audio sendrecv + video recvonly enabled');
     } else {
@@ -202,12 +209,12 @@ async function startOffer(mode, g) {
       currentMode = 'recv';
       updateButtons();
       myPc.addTransceiver('video', { direction: 'recvonly' });
-      myPc.addTransceiver('audio', { direction: 'recvonly' });
+      audioTransceiver = myPc.addTransceiver('audio', { direction: 'recvonly' });
       log('mic unavailable, downgraded to recv-only');
     }
   } else {
     myPc.addTransceiver('video', { direction: 'recvonly' });
-    myPc.addTransceiver('audio', { direction: 'recvonly' });
+    audioTransceiver = myPc.addTransceiver('audio', { direction: 'recvonly' });
     log('recv-only transceivers added (video+audio)');
   }
 
@@ -313,25 +320,30 @@ function connect() {
   };
 }
 
-// Update button visual state based on currentMode.  Both buttons stay
-// enabled so the user can switch modes in one click (互斥切换靠
-// toggleMode + cleanupConnection 的代次互锁保证安全).
+// Update button visual state based on currentMode.
+// recvBtn controls the video session lifecycle (start/stop everything).
+// callBtn only toggles audio on top of an active video session, so it is
+// disabled (grayed) when no session is running.
 function updateButtons() {
   if (currentMode === 'recv') {
     recvBtn.textContent = '停止观看';
     recvBtn.classList.add('active');
     callBtn.textContent = '双向通话';
     callBtn.classList.remove('active');
+    callBtn.disabled = false;
   } else if (currentMode === 'call') {
+    // Video is still running; recvBtn stays "停止观看" (stops everything).
+    recvBtn.textContent = '停止观看';
+    recvBtn.classList.add('active');
     callBtn.textContent = '结束通话';
     callBtn.classList.add('active');
-    recvBtn.textContent = '仅观看';
-    recvBtn.classList.remove('active');
+    callBtn.disabled = false;
   } else {
     recvBtn.textContent = '仅观看';
     callBtn.textContent = '双向通话';
     recvBtn.classList.remove('active');
     callBtn.classList.remove('active');
+    callBtn.disabled = true;
   }
 }
 
@@ -340,6 +352,10 @@ function startSession(mode) {
   if (running) return;
   running = true;
   currentMode = mode;
+  // In video-only (recv) mode, mute the audio element so the device's
+  // silence audio track (or any stray audio) is not played.  Unmuted when
+  // switching to two-way call.
+  audioEl.muted = (mode === 'recv');
   pcReconnectBackoff = 1000;
   pcReconnectCount = 0;
   updateButtons();
@@ -351,6 +367,8 @@ function startSession(mode) {
 function stopSession(reason = 'stopped') {
   running = false;
   currentMode = null;
+  renegotiating = false;
+  switching = false;
   pcReconnectBackoff = 1000;
   pcReconnectCount = 0;
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
@@ -359,20 +377,158 @@ function stopSession(reason = 'stopped') {
   log(reason);
 }
 
-// Toggle a mode button: if already active, stop; otherwise switch to it.
-// Switching is safe because cleanupConnection bumps sessionGen, making
-// the old session's getUserMedia/ICE/WS callbacks no-ops.
+// Toggle a mode button: if already active, stop the whole session;
+// otherwise switch mode.  When a session is already running, switching
+// reuses the SAME PeerConnection (only the audio transceiver direction
+// changes + a re-offer), so video never glitches and ICE/DTLS stay up.
 function toggleMode(mode) {
   if (currentMode === mode) {
     stopSession();
+  } else if (renegotiating || switching) {
+    log('mode switch ignored: operation in progress');
+  } else if (running && pc && pc.connectionState !== 'closed') {
+    switchMode(mode);
   } else {
-    if (running) stopSession();
     startSession(mode);
   }
 }
 
-recvBtn.onclick = () => toggleMode('recv');
-callBtn.onclick = () => toggleMode('call');
+// Re-negotiate on the current PC (no teardown).  Creates a fresh offer,
+// sets it as local description, and sends it over the existing WebSocket.
+// Guarded by `renegotiating` and signalingState so rapid clicks can't
+// trigger a second createOffer() while the first is still pending (which
+// would throw "Cannot create offer in state have-local-offer").
+async function renegotiate() {
+  if (!pc) return;
+  if (renegotiating) return;
+  if (pc.signalingState === 'have-local-offer' || pc.signalingState === 'closed') {
+    log('renegotiate skipped: signalingState=' + pc.signalingState);
+    return;
+  }
+  const g = sessionGen;
+  renegotiating = true;
+  updateButtons();
+  try {
+    const offer = await pc.createOffer();
+    if (g !== sessionGen) return;
+    await pc.setLocalDescription(offer);
+    if (g !== sessionGen) return;
+    sendOffer(pc.localDescription.sdp);
+    log('renegotiation offer sent');
+  } catch (err) {
+    log('renegotiate error: ' + err);
+  } finally {
+    renegotiating = false;
+    updateButtons();
+  }
+}
+
+// Set an RTCRtpTransceiver's direction with a fallback for browsers/WebViews
+// that don't implement setDirection() (they expose the `direction` property
+// directly instead).
+function setTransceiverDirection(tr, dir) {
+  if (!tr) return;
+  if (typeof tr.setDirection === 'function') {
+    tr.setDirection(dir);
+  } else {
+    tr.direction = dir;
+  }
+}
+
+// Switch between 'recv' (video-only) and 'call' (two-way audio) on the
+// existing PeerConnection.  The audio transceiver is reused: we only
+// change its direction and swap the attached mic track, then renegotiate.
+async function switchMode(newMode) {
+  if (!pc || !audioTransceiver) return;
+  switching = true;
+  const g = sessionGen;
+  try {
+    if (newMode === 'call') {
+      log('switch -> two-way call: requesting mic...');
+      let stream = null;
+      try {
+        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            video: false
+          });
+        } else {
+          log('navigator.mediaDevices unavailable');
+        }
+      } catch (err) {
+        log('getUserMedia error: ' + err);
+      }
+      if (g !== sessionGen) {
+        if (stream) stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      if (stream) {
+        localStream = stream;
+        const micTrack = stream.getAudioTracks()[0];
+        await audioTransceiver.sender.replaceTrack(micTrack);
+        setTransceiverDirection(audioTransceiver, 'sendrecv');
+        audioEl.muted = false;  // two-way call: play device audio
+        currentMode = 'call';
+        updateButtons();
+        log('mic attached, audio -> sendrecv, renegotiating...');
+        await renegotiate();
+      } else {
+        log('mic unavailable, staying video-only');
+      }
+    } else {
+      // newMode === 'recv': detach mic, set audio to recvonly.
+      log('switch -> video-only: detaching mic...');
+      if (audioTransceiver.sender) {
+        await audioTransceiver.sender.replaceTrack(null);
+      }
+      if (localStream) {
+        localStream.getTracks().forEach((t) => t.stop());
+        localStream = null;
+      }
+      setTransceiverDirection(audioTransceiver, 'recvonly');
+      audioEl.muted = true;  // video-only: don't play any audio
+      currentMode = 'recv';
+      updateButtons();
+      log('audio -> recvonly, renegotiating...');
+      await renegotiate();
+    }
+  } catch (err) {
+    log('switchMode error: ' + err);
+  } finally {
+    switching = false;
+  }
+}
+
+// recvBtn: controls the video session lifecycle.
+//   - idle        -> start video-only session
+//   - recv/call   -> stop everything (video + audio)
+recvBtn.onclick = () => {
+  if (!running) {
+    startSession('recv');
+  } else {
+    stopSession('stopped by user');
+  }
+};
+
+// callBtn: toggles audio on top of an active video session.
+//   - recv active  -> start two-way call (audio on, video stays)
+//   - call active  -> end call (audio off, video stays)
+// Disabled when no session is running (enforced by updateButtons + this guard).
+callBtn.onclick = () => {
+  if (!running || !pc || callBtn.disabled) return;
+  if (renegotiating || switching) {
+    log('call toggle ignored: operation in progress');
+    return;
+  }
+  if (currentMode === 'call') {
+    switchMode('recv');   // end call: audio off, video stays
+  } else if (currentMode === 'recv') {
+    switchMode('call');   // start call: audio on, video stays
+  }
+};
+
+// Initialize button state (callBtn starts disabled).
+updateButtons();
 </script>
 </body>
 </html>

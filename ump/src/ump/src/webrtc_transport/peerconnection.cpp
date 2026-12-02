@@ -263,8 +263,14 @@ int32_t WebrtcTransportImpl::Start() {
              config_.max_viewers, config_.signaling_url.c_str());
     if (!CreateFactory()) { started_.store(false); return -1; }
     sig_quit_.store(false);
-    mailbox_thread_ = std::thread([this] { RunSignaling(); });
-    mix_thread_ = std::thread([this] { MixThread(); });
+    mailbox_thread_ = std::thread([this] {
+        ump_common::SetThreadName("wt_signaling");
+        RunSignaling();
+    });
+    mix_thread_ = std::thread([this] {
+        ump_common::SetThreadName("wt_mix");
+        MixThread();
+    });
     return 0;
 }
 
@@ -339,6 +345,10 @@ void WebrtcTransportImpl::SendAudioFrame(const uint8_t* data, size_t size) {
     { std::lock_guard<std::mutex> lk(peers_mu_); snapshot = peers_; }
     for (auto& peer : snapshot) {
         if (!peer->pc || !peer->connected.load(std::memory_order_acquire)) continue;
+        // Only feed real audio to viewers that negotiated a bidirectional
+        // call.  Viewers in video-only mode (audio sendonly on the device
+        // side) get silence from ExternalAudioEncoder's empty-queue path.
+        if (!peer->wants_two_way_audio.load(std::memory_order_acquire)) continue;
         ExternalAudioEncoder* enc = peer->audio_registry ? peer->audio_registry->active : nullptr;
         if (enc) enc->FeedAudioFrame(data, size);
     }
@@ -347,6 +357,10 @@ void WebrtcTransportImpl::SendAudioFrame(const uint8_t* data, size_t size) {
 bool WebrtcTransportImpl::CreateFactory() {
     network_thread_ = webrtc::Thread::CreateWithSocketServer();
     signaling_thread_ = webrtc::Thread::Create();
+    // rtc::Thread::SetName() only labels libwebrtc's own debug/DCHECK output
+    // (it does not write /proc/.../comm); must be called before Start().
+    network_thread_->SetName("wt_net", nullptr);
+    signaling_thread_->SetName("wt_sig", nullptr);
     network_thread_->Start(); signaling_thread_->Start();
     track_source_ = webrtc::make_ref_counted<ExternalVideoTrackSource>(
         config_.video_width, config_.video_height, config_.video_fps);
@@ -417,9 +431,18 @@ std::shared_ptr<WebrtcTransportImpl::PeerContext> WebrtcTransportImpl::CreatePee
             p->need_keyframe = true;
             ump_info("[webrtc] viewer (peer_id=%s) connected\n", p->peer_id.c_str());
             if (viewer_listener_) viewer_listener_->OnViewerConnected(p->peer_id);
+            // ICE just came up: recompute the aggregated audio state.  This
+            // is what makes a first-time "two-way call" actually start audio
+            // (HandleOffer's publish ran while connected was still false).
+            CheckAudioCallState();
         } else {
             ump_info("[webrtc] viewer (peer_id=%s) disconnected\n", p->peer_id.c_str());
             if (viewer_listener_) viewer_listener_->OnViewerDisconnected(p->peer_id);
+            // ICE dropped: recompute so this peer (connected=false) is
+            // filtered out of the aggregation.  wants_two_way_audio is NOT
+            // cleared here — it is SDP state, and if ICE recovers the audio
+            // should come back automatically (handled by the branch above).
+            CheckAudioCallState();
             // Do NOT call RemoveSource / RemoveSink here.  This callback may
             // fire multiple times (kFailed then kClosed during Close()), and
             // RemoveSource on a non-present source is UB.  Actual unregistration
@@ -440,6 +463,19 @@ std::shared_ptr<WebrtcTransportImpl::PeerContext> WebrtcTransportImpl::CreatePee
         if (!track) return;
         if (track->kind() == "audio") {
             auto at = static_cast<webrtc::AudioTrackInterface*>(track.get());
+            // Renegotiation (audio direction sendrecv<->recvonly) can fire
+            // on_track again for the same peer.  We MUST unregister the
+            // previous sink from the track and the audio mixer BEFORE
+            // resetting remote_audio_sink — otherwise the mixer keeps a
+            // dangling pointer and MixThread() segfaults inside Mix().
+            if (p->audio_sink_added.exchange(false, std::memory_order_acq_rel)) {
+                if (p->remote_audio_track && p->remote_audio_sink)
+                    p->remote_audio_track->RemoveSink(p->remote_audio_sink.get());
+            }
+            if (p->audio_source_added.exchange(false, std::memory_order_acq_rel)) {
+                if (audio_mixer_ && p->remote_audio_sink)
+                    audio_mixer_->RemoveSource(p->remote_audio_sink.get());
+            }
             p->remote_audio_track = at;
             p->remote_audio_sink = std::make_unique<RemoteAudioSink>(p->peer_id);
             at->AddSink(p->remote_audio_sink.get());
@@ -451,6 +487,11 @@ std::shared_ptr<WebrtcTransportImpl::PeerContext> WebrtcTransportImpl::CreatePee
             ump_info("[webrtc] remote audio track bound for peer=%s\n",
                      p->peer_id.c_str());
         } else if (track->kind() == "video") {
+            // Same cleanup-on-rebind discipline as the audio branch above.
+            if (p->video_sink_added.exchange(false, std::memory_order_acq_rel)) {
+                if (p->remote_video_source && p->remote_video_encoded_sink)
+                    p->remote_video_source->RemoveEncodedSink(p->remote_video_encoded_sink.get());
+            }
             auto vt = static_cast<webrtc::VideoTrackInterface*>(track.get());
             p->remote_video_encoded_sink = std::make_unique<RemoteVideoEncodedSink>(
                 p->peer_id, video_receiver_);
@@ -537,16 +578,69 @@ std::string WebrtcTransportImpl::HandleOffer(std::shared_ptr<PeerContext> peer, 
         ump_error("[webrtc] SetRemoteDescription failed: %s\n", set_remote->error().c_str()); return {};
     }
 
+    // Decide whether this viewer wants a bidirectional audio call by parsing
+    // the audio m-line direction directly from the offer SDP.  This is more
+    // reliable than reading transceiver->direction() right after
+    // SetRemoteDescription, whose value can differ across libwebrtc versions
+    // (the answerer may not have finalized the negotiated direction yet).
+    //   browser offers audio recvonly -> "仅观看"  -> two_way=false
+    //   browser offers audio sendrecv -> "双向通话" -> two_way=true
+    //   browser offers audio sendonly -> device only receives -> two_way=false
+    //   no audio m-line at all        -> two_way=false (don't open audio)
+    // RFC 3264: if a direction attribute exists it wins; within the audio
+    // section, absence of any direction attribute defaults to sendrecv.
+    bool two_way = true;
+    bool found_audio = false;
+    {
+        auto rtrim = [](std::string& s) {
+            while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r'))
+                s.pop_back();
+        };
+        bool in_audio = false;
+        size_t pos = 0;
+        while (pos < offer_sdp.size()) {
+            size_t nl = offer_sdp.find('\n', pos);
+            std::string line = offer_sdp.substr(pos,
+                (nl == std::string::npos ? offer_sdp.size() : nl) - pos);
+            rtrim(line);
+            pos = (nl == std::string::npos) ? offer_sdp.size() : nl + 1;
+
+            if (line.size() >= 2 && line[0] == 'm' && line[1] == '=') {
+                if (in_audio) break;  // left the audio section
+                in_audio = (line.compare(0, 7, "m=audio") == 0);
+                if (in_audio) found_audio = true;
+                continue;
+            }
+            if (!in_audio) continue;
+            if (line == "a=sendrecv") { two_way = true;  break; }
+            if (line == "a=sendonly") { two_way = false; break; }
+            if (line == "a=recvonly") { two_way = false; break; }
+            if (line == "a=inactive") { two_way = false; break; }
+        }
+    }
+    two_way = found_audio && two_way;
+    peer->wants_two_way_audio.store(two_way, std::memory_order_release);
+    ump_info("[webrtc] peer=%s audio direction from SDP: %s (two_way=%d)\n",
+             peer->peer_id.c_str(),
+             !found_audio ? "(no audio m-line)" : (two_way ? "sendrecv" : "recvonly/sendonly/inactive"),
+             two_way ? 1 : 0);
+
     auto answer_obs = scoped_refptr<PromiseCreateSdpObserver>(new PromiseCreateSdpObserver());
     peer->pc->CreateAnswer(answer_obs.get(), webrtc::PeerConnectionInterface::RTCOfferAnswerOptions());
     if (!answer_obs->Wait(sig_quit_)) {
-        ump_error("[webrtc] CreateAnswer failed: %s\n", answer_obs->error().c_str()); return {};
+        ump_error("[webrtc] CreateAnswer failed: %s\n", answer_obs->error().c_str());
+        peer->wants_two_way_audio.store(false, std::memory_order_release);
+        CheckAudioCallState();
+        return {};
     }
     auto answer_desc = answer_obs->TakeDesc();
     auto set_local = scoped_refptr<PromiseSetLocalObserver>(new PromiseSetLocalObserver());
     peer->pc->SetLocalDescription(std::move(answer_desc), set_local);
     if (!set_local->Wait(sig_quit_)) {
-        ump_error("[webrtc] SetLocalDescription failed: %s\n", set_local->error().c_str()); return {};
+        ump_error("[webrtc] SetLocalDescription failed: %s\n", set_local->error().c_str());
+        peer->wants_two_way_audio.store(false, std::memory_order_release);
+        CheckAudioCallState();
+        return {};
     }
     // Trickle ICE: send the answer immediately; candidates are forwarded
     // separately via OnIceCandidate -> SendIceCandidate.
@@ -556,7 +650,17 @@ std::string WebrtcTransportImpl::HandleOffer(std::shared_ptr<PeerContext> peer, 
         if (!local) return false;
         return local->ToString(&sdp) && !sdp.empty();
     });
-    if (!ok) { ump_error("[webrtc] serialize answer SDP failed\n"); return {}; }
+    if (!ok) {
+        ump_error("[webrtc] serialize answer SDP failed\n");
+        peer->wants_two_way_audio.store(false, std::memory_order_release);
+        CheckAudioCallState();
+        return {};
+    }
+    // Negotiation fully succeeded: publish the aggregated audio state now,
+    // right before returning the answer.  All failure exits above reset
+    // wants_two_way_audio but do NOT publish, so a dead viewer can never
+    // leave the audio pipeline running.
+    CheckAudioCallState();
     ump_info("[webrtc] answer ready (trickle), sdp_len=%zu\n", sdp.size());
     return sdp;
 }
@@ -601,6 +705,34 @@ void WebrtcTransportImpl::DetachPeer(const std::shared_ptr<PeerContext>& p) {
     }
 }
 
+void WebrtcTransportImpl::CheckAudioCallState() {
+    // Aggregate across ALL peers: the two-way audio call is ON as long as
+    // any single connected (pc alive + ICE connected) viewer wants it.
+    // Peers that are dead, not yet connected, or in video-only mode do not
+    // contribute.  If the aggregated result differs from the last published
+    // state, notify the viewer listener (which opens/closes ALSA + AEC).
+    std::vector<std::shared_ptr<PeerContext>> snapshot;
+    { std::lock_guard<std::mutex> lk(peers_mu_); snapshot = peers_; }
+
+    bool any_two_way = false;
+    for (auto& p : snapshot) {
+        // Only count peers that are still alive (pc non-null) and connected.
+        // A peer whose viewer left or whose ICE failed must not keep audio on.
+        if (!p || !p->pc || !p->connected.load(std::memory_order_acquire)) continue;
+        if (p->wants_two_way_audio.load(std::memory_order_acquire)) {
+            any_two_way = true;
+            break;
+        }
+    }
+
+    bool prev = audio_call_state_.exchange(any_two_way, std::memory_order_acq_rel);
+    if (prev == any_two_way) return;  // no change
+
+    ump_info("[webrtc] aggregated audio call state: %s (prev=%s)\n",
+             any_two_way ? "ON" : "OFF", prev ? "ON" : "OFF");
+    if (viewer_listener_) viewer_listener_->OnAudioCallStateChanged(any_two_way);
+}
+
 void WebrtcTransportImpl::RemoveDeadPeers() {
     // 1. Collect dead peers.  Two cases:
     //    a) p->pc still set but !connected — need Close() + detach + erase.
@@ -642,6 +774,9 @@ void WebrtcTransportImpl::RemoveDeadPeers() {
                 [](const std::shared_ptr<PeerContext>& p) { return p->pc == nullptr; }),
             peers_.end());
     }
+    // A peer that wanted two-way audio may have left; recompute so the device
+    // stops capturing if no remaining viewer needs it.
+    if (!to_detach.empty()) CheckAudioCallState();
 }
 
 void WebrtcTransportImpl::RunSignaling() {
@@ -690,21 +825,46 @@ void WebrtcTransportImpl::RunSignaling() {
                 JsonGetString(msg, "peer_id", peer_id);
                 if (offer_sdp.empty()) { ump_error("[webrtc] offer with empty sdp\n"); continue; }
 
+                // Renegotiation: if a peer with this peer_id already has a
+                // live PeerConnection, reuse it.  Otherwise the browser's
+                // re-offer (same WS, same peer_id) would create a second PC
+                // with a different ICE/DTLS identity, and the answer would
+                // not match the browser's existing PC — breaking the call
+                // and leaking peers until max_viewers is hit.
+                std::shared_ptr<PeerContext> peer;
+                bool renegotiation = false;
                 {
                     std::lock_guard<std::mutex> lk(peers_mu_);
-                    int live = 0;
-                    for (auto& p : peers_) if (p->pc) ++live;
-                    if (live >= config_.max_viewers) {
-                        ump_warn("[webrtc] max viewers (%d) reached, rejecting offer\n", config_.max_viewers);
-                        continue;
+                    for (auto& p : peers_) {
+                        if (p->pc && p->peer_id == peer_id) {
+                            peer = p;
+                            renegotiation = true;
+                            break;
+                        }
                     }
                 }
 
-                auto peer = CreatePeer(peer_id.empty() ? "viewer" : peer_id);
-                if (!peer) { ump_error("[webrtc] create peer failed\n"); continue; }
-                {
-                    std::lock_guard<std::mutex> lk(peers_mu_);
-                    peers_.push_back(peer);
+                if (!peer) {
+                    // New viewer: enforce max_viewers before creating a PC.
+                    {
+                        std::lock_guard<std::mutex> lk(peers_mu_);
+                        int live = 0;
+                        for (auto& p : peers_) if (p->pc) ++live;
+                        if (live >= config_.max_viewers) {
+                            ump_warn("[webrtc] max viewers (%d) reached, rejecting offer\n",
+                                     config_.max_viewers);
+                            continue;
+                        }
+                    }
+                    peer = CreatePeer(peer_id.empty() ? "viewer" : peer_id);
+                    if (!peer) { ump_error("[webrtc] create peer failed\n"); continue; }
+                    {
+                        std::lock_guard<std::mutex> lk(peers_mu_);
+                        peers_.push_back(peer);
+                    }
+                } else {
+                    ump_info("[webrtc] renegotiation offer from peer_id=%s, reusing PC\n",
+                             peer_id.c_str());
                 }
 
                 std::string answer_sdp = HandleOffer(peer, offer_sdp);
@@ -729,8 +889,8 @@ void WebrtcTransportImpl::RunSignaling() {
                 if (!ws.SendText(answer_frame)) {
                     ump_error("[webrtc] send answer failed\n");
                 } else {
-                    ump_info("[webrtc] answer sent to viewer (peer_id=%s), sdp_len=%zu\n",
-                             peer->peer_id.c_str(), answer_sdp.size());
+                    ump_info("[webrtc] answer sent to viewer (peer_id=%s, renegotiation=%d), sdp_len=%zu\n",
+                             peer->peer_id.c_str(), renegotiation ? 1 : 0, answer_sdp.size());
                 }
             } else if (type == "bye") {
                 std::string bye_peer;
@@ -743,12 +903,18 @@ void WebrtcTransportImpl::RunSignaling() {
                             ump_info("[webrtc] viewer (peer_id=%s) left, closing\n",
                                      bye_peer.c_str());
                             p->connected.store(false, std::memory_order_release);
+                            // Peer is being destroyed: clear its audio flag
+                            // so it no longer contributes to the aggregation.
+                            p->wants_two_way_audio.store(false, std::memory_order_release);
                             to_close = p->pc;
                             p->pc = nullptr;
                         }
                     }
                 }
                 if (to_close) to_close->Close();
+                // Recompute unconditionally: the leaving peer may have been
+                // the only one wanting two-way audio.
+                CheckAudioCallState();
             } else if (type == "candidate") {
                 // Trickle ICE: apply a remote (browser) candidate to the
                 // matching peer's PeerConnection.

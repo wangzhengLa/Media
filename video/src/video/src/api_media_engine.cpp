@@ -38,10 +38,12 @@ namespace ecovacs
         return std::make_unique<VideoPushElement>();
     }
      
+#if defined(ENABLE_LIVE555) || defined(ENABLE_RTSP_SERVER)
     std::unique_ptr<VideoRtspPushElement> VideoRtspPushElement::Create()
     {
         return std::make_unique<VideoRtspPushElement>();
     }
+#endif  // ENABLE_LIVE555 || ENABLE_RTSP_SERVER
 
 #if defined(ENABLE_WEBRTC)
     std::unique_ptr<VideoWebrtcPushElement> VideoWebrtcPushElement::Create()
@@ -142,6 +144,13 @@ namespace ecovacs
         else
             strncpy(config->unix_socket_path, "/tmp/ubus.sock", path_array_len - 1);
         config->unix_socket_path[path_array_len - 1] = '\0';
+
+        //  AI 模型配置文件路径，默认 /etc/conf/models.json
+        cJSON *ptAiModelsJson = cJSON_GetObjectItem(ptObject, "ai_models_json");
+        if (ptAiModelsJson && ptAiModelsJson->valuestring)
+            config->ai_models_json_ = ptAiModelsJson->valuestring;
+        else
+            config->ai_models_json_ = "/etc/conf/models.json";
 
         cJSON *ptArrayItem = cJSON_GetObjectItem(ptObject, "captrue_cfg");
         config->capture_cfg_.device_number_ = cJSON_GetArraySize(ptArrayItem);
@@ -357,7 +366,10 @@ namespace ecovacs
 
         quit_.store(false);
         event_thread_ = std::thread([this]
-                                    { while (EventProcess()); });
+                                    {
+                                        video_common::SetThreadName("media_evt");
+                                        while (EventProcess());
+                                    });
 
         // 初始化所有元件为 nullptr
         video_photograph_element_ = nullptr;
@@ -654,6 +666,7 @@ namespace ecovacs
         return 0;
     }
 
+#if defined(ENABLE_LIVE555) || defined(ENABLE_RTSP_SERVER)
   int32_t MediaEngine::StartRtspPush()
     {
         std::lock_guard<std::mutex> guard(api_lock_);
@@ -722,7 +735,7 @@ namespace ecovacs
             if (!video_rtsp_push_element_)
                 return -1;
 
-#if defined(USE_LIVE555_RTSP)
+#if defined(ENABLE_LIVE555)
             auto push = VideoLive555Push::Create();
 #else
             auto push = VideoRtspPush::Create();
@@ -735,14 +748,17 @@ namespace ecovacs
             ump_info("RTSP push: audio_noise_level=[%d]\r\n",
                      media_engine_cfg_.pusher_cfg_.audio_noise_level);
 
-            // AEC / 采集配置透传
+#if defined(ENABLE_RTSP_SERVER)
+            // AEC / 采集配置透传：这一组 setter 是 xop 的 VideoRtspPush 专属，
+            // VideoLive555Push 只提供 SetAudioNoiseLevel，不提供下列接口。
             push->SetAudioDevice(media_engine_cfg_.pusher_cfg_.audio_device);
             push->SetAudioCaptureChannels(media_engine_cfg_.pusher_cfg_.audio_capture_channels);
             push->SetAudioMicChannel(media_engine_cfg_.pusher_cfg_.audio_mic_channel);
             push->SetAudioRefChannel(media_engine_cfg_.pusher_cfg_.audio_ref_channel);
             push->SetAecEnabled(media_engine_cfg_.pusher_cfg_.aec_enabled != 0);
+#endif
 
-#if defined(USE_LIVE555_RTSP)
+#if defined(ENABLE_LIVE555)
             video_rtsp_push_element_->video_push_ = std::shared_ptr<VideoLive555Push>(push.release());
 #else
             video_rtsp_push_element_->video_push_ = std::shared_ptr<VideoRtspPush>(push.release());
@@ -841,6 +857,20 @@ namespace ecovacs
 
         return 0;
     }
+#else   // ENABLE_LIVE555 / ENABLE_RTSP_SERVER 都关闭
+    // 两套实现都未启用时保留接口：ubus 的 start_rtsp_push / stop_rtsp_push 仍可调，
+    // 但不再触碰任何 xop / live555 代码，直接返回失败。
+    int32_t MediaEngine::StartRtspPush()
+    {
+        ump_info("[video] StartRtspPush ignored: ENABLE_LIVE555 / ENABLE_RTSP_SERVER both OFF\n");
+        return -1;
+    }
+
+    int32_t MediaEngine::StopRtspPush()
+    {
+        return -1;
+    }
+#endif  // ENABLE_LIVE555 || ENABLE_RTSP_SERVER
 
 
 #if defined(ENABLE_WEBRTC)
@@ -1047,7 +1077,7 @@ namespace ecovacs
             if (!video_ai_process_element_)
                 return -1;
 
-            auto ai = VideoAI::Create();
+            auto ai = VideoAI::Create(media_engine_cfg_.ai_models_json_);
             if (!ai)
                 return -1;
             video_ai_process_element_->video_ai_ = std::shared_ptr<VideoAI>(ai.release());

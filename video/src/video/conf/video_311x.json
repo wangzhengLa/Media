@@ -1,5 +1,6 @@
 {
     "unix_sock_path": "/tmp/ubus.sock",
+    "ai_models_json": "/etc/conf/models.json",
     "captrue_cfg": [
         {
             "width": 1280,

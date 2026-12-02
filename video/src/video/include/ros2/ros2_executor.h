@@ -66,6 +66,7 @@ private:
     {
         executor_thread_ = std::make_unique<std::thread>([this]()
                                                          {
+      video_common::SetThreadName("ros2_exec");
       RCLCPP_INFO(rclcpp::get_logger("GlobalExecutor"),
                   "Starting multi-threaded executor with %zu threads",
                   this->executor_.get_number_of_threads());

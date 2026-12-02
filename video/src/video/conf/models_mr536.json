@@ -1,0 +1,30 @@
+{
+    "models": [
+        {
+            "name": "yolov8s_640x480end_mr536_split_uint8_x536.nb",
+            "id": 1,
+            "times": 6,
+            "filepath": "./yolov8s_640x480end_mr536_split_uint8_x536.nb",
+            "config": {
+                "score_threshold": 0.3,
+                "nms_threshold": 0.7,
+                "postprocess_method_type": 1,
+                "input_width": 640,
+                "input_height": 480
+            }
+        },
+        {
+            "name":"yolov8n_640x480_end2end_uint8_x536",
+            "id":3,
+            "times":3,
+            "filepath":"./yolov8n_640x480_end2end_uint8_x536.nb",
+            "config":{
+                "score_threshold":0.3,
+                "nms_threshold":0.7,
+                "input_width":640,
+                "input_height":480,
+                "postprocess_method_type":1
+            }
+		}
+    ]
+}

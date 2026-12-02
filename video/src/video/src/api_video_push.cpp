@@ -72,6 +72,7 @@ namespace ecovacs
             std::lock_guard<std::mutex> guard(api_lock_);
             pushThread_ = std::thread([this]
                                       {
+                video_common::SetThreadName("vpush");
                 const uint32_t KSleepMs = 5;
                 while (PushProcess())
                 {

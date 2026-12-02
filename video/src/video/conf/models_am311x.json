@@ -1,0 +1,115 @@
+{
+    "models": [
+        {
+            "name": "yolov8n_640x480_end2end_14cls_split3",
+            "id": 1,
+            "times": 6,
+            "core": 0,
+            "limit": 17,
+            "filepath": "/etc/conf/model/yolov8n_640x480_end2end_14cls_split3_all_int8_amai.bin",
+            "io_config": "/etc/conf/model/yolov8n_640x480_end2end_14cls_split3_all_int8.config",
+            "gdc": 1,
+            "otaModule": "NetEn1",
+            "config": {
+                "score_threshold": 0.3,
+                "nms_threshold": 0.45,
+                "input_width": 640,
+                "input_height": 480,
+                "postprocess_method_type": 0,
+                "class_names": [
+                    "Bed",
+                    "Sofa",
+                    "TV",
+                    "Coffee Table",
+                    "TV Stand",
+                    "Stool",
+                    "Cabinet",
+                    "Table",
+                    "Curtains",
+                    "Window",
+                    "Green Plants",
+                    "Cupboard",
+                    "Chair",
+                    "Door"
+                ]
+            },
+            "ver": "0.0.1",
+            "checksum": "",
+            "size": 0
+        },
+        {
+            "name": "ground_yolov8n_mhead_640_npp",
+            "id": 2,
+            "times": 10,
+            "core": 0,
+            "limit": 17,
+            "filepath": "/etc/conf/model/yolov8n_mhead_640x480_end2end_npp_all_int8_amai.bin",
+            "io_config": "/etc/conf/model/yolov8n_mhead_640x480_end2end_npp_all_int8.config",
+            "gdc": 0,
+            "otaModule": "NetEn2",
+            "config": {
+                "input_encoding": "rgb_uint8",
+                "score_threshold": 0.3,
+                "nms_threshold": 0.7,
+                "input_width": 640,
+                "input_height": 480,
+                "postprocess_method_type": 0,
+                "class_names": [
+                    "Trash can",
+                    "Cleaning cloth",
+                    "Rug",
+                    "Shoes",
+                    "Wire",
+                    "Sliding rail",
+                    "Wheels",
+                    "seat_base",
+                    "scales",
+                    "sandbasin",
+                    "bei_bowl",
+                    "wan_bowl",
+                    "big_shack",
+                    "sml_shack",
+                    "shit"
+                ],
+                "branches": [
+                    {
+                        "class_count": 7,
+                        "scales": [
+                            {"box": 25, "classes": 2, "score_sum": 27},
+                            {"box": 15, "classes": 1, "score_sum": 13},
+                            {"box": 34, "classes": 9, "score_sum": 29}
+                        ]
+                    },
+                    {
+                        "class_count": 2,
+                        "scales": [
+                            {"box": 0, "classes": 31, "score_sum": 30},
+                            {"box": 11, "classes": 20, "score_sum": 10},
+                            {"box": 28, "classes": 32, "score_sum": 23}
+                        ]
+                    },
+                    {
+                        "class_count": 5,
+                        "scales": [
+                            {"box": 6, "classes": 24, "score_sum": 8},
+                            {"box": 17, "classes": 16, "score_sum": 5},
+                            {"box": 26, "classes": 21, "score_sum": 22}
+                        ]
+                    },
+                    {
+                        "class_count": 1,
+                        "scales": [
+                            {"box": 18, "classes": 4, "score_sum": 3},
+                            {"box": 35, "classes": 19, "score_sum": 33, "enabled": false},
+                            {"box": 14, "classes": 12, "score_sum": 7, "enabled": false}
+                        ]
+                    }
+                ]
+            },
+            "ver": "0.0.1",
+            "checksum": "",
+            "size": 0,
+            "configpath": "/etc/conf/model/yolov8n_mhead_640x480_end2end_npp_all_int8.config"
+        }
+    ]
+}

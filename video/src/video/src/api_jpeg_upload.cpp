@@ -62,6 +62,7 @@ namespace ecovacs
             grap_config_ = grap_conf;
             uploadThread_ = std::thread([this]
                                         {
+                video_common::SetThreadName("jpeg_upload");
                 while (UploadProcess())
                 {
                     // 线程内已有 sleep

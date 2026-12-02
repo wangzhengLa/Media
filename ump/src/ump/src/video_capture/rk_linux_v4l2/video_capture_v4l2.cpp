@@ -350,7 +350,7 @@ namespace ecovacs
                 _captureThread = std::thread(
                     [this]
                     {
-                        prctl(PR_SET_NAME, "capture_process");
+                        ump_common::SetThreadName("capture_process");
                         int policy;
                         struct sched_param param;
                         pthread_getschedparam(pthread_self(), &policy, &param);

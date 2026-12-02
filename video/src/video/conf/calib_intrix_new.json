@@ -1,0 +1,57 @@
+{
+  "version": "1.0.0",
+  "camera_parameters": {
+    "intrinsics_and_distortion": [
+      409.83319370593284,
+      411.18082305326783,
+      403.32960526868123,
+      298.1042472175966,
+      0.06892773236969371,
+      -0.23206761576871174,
+      0.0,
+      0.0,
+      0.08725652610931808,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "camera_matrix": {
+      "fx": 409.83319370593284,
+      "fy": 411.18082305326783,
+      "cx": 403.32960526868123,
+      "cy": 298.1042472175966
+    },
+    "distortion_coefficients": {
+      "radial": {
+        "k1": 0.06892773236969371,
+        "k2": -0.23206761576871174,
+        "k3": 0.08725652610931808,
+        "k4": 0.0,
+        "k5": 0.0,
+        "k6": 0.0
+      },
+      "tangential": {
+        "p1": 0.0,
+        "p2": 0.0
+      }
+    }
+  },
+  "image_properties": {
+    "width": 800,
+    "height": 600,
+    "channels": 3,
+    "pixel_format": "BGR"
+  },
+  "calibration_quality": {
+    "mean_reprojection_error": 0.02377058699375608,
+    "calibration_date": "2026-09-22",
+    "calibration_method": "chessboard",
+    "num_calibration_images": 43
+  },
+  "chessboard_info": {
+    "board_size": [
+      11,
+      8
+    ]
+  }
+}

@@ -201,7 +201,7 @@ void ApiRtspServer::Stop() {
 }
 
 void ApiRtspServer::EventLoopFunc() {
-    prctl(PR_SET_NAME, "apirtsp_loop");
+    video_common::SetThreadName("apirtsp_loop");
     env_->taskScheduler().doEventLoop(&watch_var_);
 }
 

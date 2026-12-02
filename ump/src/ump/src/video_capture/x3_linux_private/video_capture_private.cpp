@@ -164,6 +164,7 @@ namespace ecovacs
                 _captureThread = std::thread(
                     [this]
                     {
+                        ump_common::SetThreadName("x3_capture");
                         while (CaptureProcess())
                         {
                         }

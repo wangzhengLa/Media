@@ -169,6 +169,10 @@ private:
         scoped_refptr<webrtc::VideoTrackSourceInterface> remote_video_source;
         std::atomic<bool> connected{false};
         std::atomic<bool> need_keyframe{true};
+        // Whether this viewer's latest offer requested bidirectional audio
+        // (audio m-line direction sendrecv).  Used to aggregate the device
+        // audio capture state across all viewers.
+        std::atomic<bool> wants_two_way_audio{false};
         // Guards RemoveSource: only call AudioMixer::RemoveSource once
         // per source, and only if AddSource succeeded.
         std::atomic<bool> audio_source_added{false};
@@ -182,6 +186,12 @@ private:
     std::string HandleOffer(std::shared_ptr<PeerContext> peer, const std::string& offer_sdp);
     void RemoveDeadPeers();
     void RunSignaling();
+    // Aggregate two-way-audio requirement across ALL peers: call is ON if
+    // any connected (pc alive + ICE up) viewer wants it.  Notify the viewer
+    // listener only when the aggregated state changes.  Call after any
+    // peer's wants_two_way_audio changes (offer renegotiation), a peer
+    // connects/disconnects, or a peer is removed.
+    void CheckAudioCallState();
     // Unregister all sinks/sources for a peer.  Safe to call multiple times:
     // each removal is guarded by an atomic flag so it happens exactly once.
     // Must be called WITHOUT holding peers_mu_ because it invokes libwebrtc
@@ -197,6 +207,9 @@ private:
     IWebrtcViewerListener* viewer_listener_ = nullptr;
     IWebrtcAudioReceiver* audio_receiver_ = nullptr;
     IWebrtcVideoReceiver* video_receiver_ = nullptr;
+    // Last aggregated two-way-audio state reported to the viewer listener.
+    // Used to avoid redundant OnAudioCallStateChanged callbacks.
+    std::atomic<bool> audio_call_state_{false};
     std::atomic<bool> started_{false}, quit_{false}, sig_quit_{false};
     std::thread mailbox_thread_;
     std::unique_ptr<webrtc::Thread> network_thread_, signaling_thread_;

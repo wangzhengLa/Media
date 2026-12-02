@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.0.2)
+
 project(video)
 
 # ============================================================================
@@ -11,6 +12,10 @@ else()
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -rdynamic -fPIC -O2")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -rdynamic -fPIC -O2 -std=c++17")
 endif()
+
+# Make video_common::SetThreadName() available to every C++ translation unit
+# without repeating the include in 20+ files (thread naming is cross-cutting).
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -include ${CMAKE_CURRENT_SOURCE_DIR}/include/thread_util.h")
 
 # 屏蔽 ISP 相关的重复定义警告
 add_definitions(-Wno-builtin-macro-redefined)
@@ -28,9 +33,27 @@ option(ENABLE_ROS2 "enable ros2_humble flag" OFF)
 option(ENABLE_WEBSOCKETS "enable websockets flag" OFF)
 option(ENABLE_ICEORYX "enable iceoryx flag" OFF)
 option(ENABLE_ISP "enable ISP management" OFF)
-option(USE_LIVE555_RTSP "Use live555-based RTSP push (src/rtsp self-adapted wrapper) instead of xop" ON)
+# live555 与 rtspserver(xop) 是两套互相独立的第三方依赖与实现：各有自己的
+# 源码、头文件、库文件和板型 DEP_PROJS 项，因此用两个独立开关分别控制，默认都关。
+# 注意：二者在 MediaEngine::StartRtspPush 中共用同一个推流槽位，故不可同时启用。
+option(ENABLE_LIVE555 "enable live555 RTSP push (src/rtsp wrapper + live555 .a)" OFF)
+option(ENABLE_RTSP_SERVER "enable xop RTSP server push (librtsp_server.so)" OFF)
 option(ENABLE_MP4_RECORD "enable mp4 video recording" OFF)
 option(ENABLE_WEBRTC "enable official transport-only trimmed WebRTC push" OFF)
+
+if(ENABLE_LIVE555 AND ENABLE_RTSP_SERVER)
+    message(FATAL_ERROR "ENABLE_LIVE555 and ENABLE_RTSP_SERVER are mutually exclusive: "
+                        "MediaEngine has only one RTSP push slot")
+endif()
+
+# 两个开关都关闭时，业务层 Start/StopRtspPush 降级为返回 -1 的空实现，
+# ubus 的 start_rtsp_push / stop_rtsp_push 接口保持不变。
+if(ENABLE_LIVE555)
+    add_definitions(-DENABLE_LIVE555 -DNO_OPENSSL)
+endif()
+if(ENABLE_RTSP_SERVER)
+    add_definitions(-DENABLE_RTSP_SERVER)
+endif()
 
 
 # ============================================================================
@@ -85,11 +108,16 @@ set(THIRD_PARTY_LIBS
     libjpeg-turbo
     # 网络库
     libwebsockets
-    rtspserver
     # 可选库
     boost
     iceoryx
 )
+
+# rtspserver 的 xop/*.h 与 librtsp_server.so 只属于 xop 这一套依赖，与 live555 无关；
+# 只有 ENABLE_RTSP_SERVER=ON 时才暴露它的 include / -L 路径。
+if(ENABLE_RTSP_SERVER)
+    list(APPEND THIRD_PARTY_LIBS rtspserver)
+endif()
 
 
 # MP4 录像：开启时才引入 mp4v2
@@ -142,6 +170,59 @@ foreach(lib ${THIRD_PARTY_LIBS})
     configure_third_party_library(${lib})
 endforeach()
 
+# ============================================================================
+# Fast-DDS 依赖（仅 AI 平台：am311x / mr536-AW）
+#   video 把 AI 测距结果发布到 "AiResultTopic"，下游订阅者消费。
+# ============================================================================
+if(USE_AM311X_PLATFORM OR USE_AW_PLATFORM)
+    set(fastrtps_DIR         ${THIRD_PARTY_BASE}/Fast-DDS/install/root/usr/share/fastrtps/cmake)
+    set(fastcdr_DIR          ${THIRD_PARTY_BASE}/Fast-CDR/install/root/usr/lib/cmake/fastcdr)
+    set(foonathan_memory_DIR ${THIRD_PARTY_BASE}/foonathan_memory_vendor/install/root/usr/lib/foonathan_memory/cmake)
+    set(tinyxml2_DIR         ${THIRD_PARTY_BASE}/tinyxml2/install/root/usr/lib/cmake/tinyxml2)
+    find_package(tinyxml2 REQUIRED)
+    find_package(fastcdr 2 REQUIRED)
+    find_package(foonathan_memory REQUIRED)
+    find_package(fastrtps REQUIRED)
+    message(STATUS "Fast-DDS: enabled (fastrtps + fastcdr)")
+else()
+    message(STATUS "Fast-DDS: disabled (not am311x/aw platform)")
+endif()
+
+# ============================================================================
+#  AI 推理库（am311x 和 mr536/AW 各有自己的三方库，C++ 接口一致）
+#   am311x -> third_party/am3113_ai/ (libshunzao_ai.so)
+#   mr536  -> third_party/mr536_ai/  (libshunzao_ai_lib.so + libNBGlinker.so + libVIPhal.so)
+# ============================================================================
+if(USE_AM311X_PLATFORM)
+    set(SHUNZAO_AI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/am3113_ai)
+elseif(USE_AW_PLATFORM)
+    set(SHUNZAO_AI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mr536_ai)
+endif()
+if(SHUNZAO_AI_DIR)
+    include_directories(${SHUNZAO_AI_DIR}/include)
+    link_directories(${SHUNZAO_AI_DIR}/lib)
+endif()
+
+# OpenCV / zlib 通用路径（从各自项目 install 目录取，两个平台共用）。
+# 用完整路径直接链接，避免 link_directories 引入 rootfs 的 libpthread.so。
+set(OPENCV_LIB_DIR ${THIRD_PARTY_BASE}/opencv/install/root/usr/lib)
+set(OPENCV_CORE_SO ${OPENCV_LIB_DIR}/libopencv_core.so.3.4)
+set(OPENCV_IMGPROC_SO ${OPENCV_LIB_DIR}/libopencv_imgproc.so.3.4)
+set(OPENCV_IMGCODECS_SO ${OPENCV_LIB_DIR}/libopencv_imgcodecs.so.3.4)
+set(OPENCV_HIGHGUI_SO ${OPENCV_LIB_DIR}/libopencv_highgui.so.3.4)
+set(ZLIB_SO ${THIRD_PARTY_BASE}/zlib/install/root/usr/lib/libz.so.1)
+set(LIBPNG_SO ${THIRD_PARTY_BASE}/libpng/install/root/usr/lib/libpng16.so.16)
+if(EXISTS ${OPENCV_CORE_SO} AND EXISTS ${OPENCV_IMGPROC_SO})
+    message(STATUS "OpenCV .so found at ${OPENCV_LIB_DIR}")
+else()
+    message(WARNING "OpenCV .so not found at ${OPENCV_LIB_DIR}")
+endif()
+# OpenCV 头文件路径（api_video_ai_process.h 直接 include opencv2 用于去畸变）
+set(OPENCV_INCLUDE_DIR ${THIRD_PARTY_BASE}/opencv/install/root/usr/include)
+if(EXISTS ${OPENCV_INCLUDE_DIR})
+    include_directories(${OPENCV_INCLUDE_DIR})
+endif()
+
 
 # AW 平台特殊处理
 if(USE_AW_PLATFORM)
@@ -155,6 +236,10 @@ endif()
 # ============================================================================
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include/ros2)
+# DDS 生成代码头文件（AIResult*.h）在 include/dds
+if(USE_AM311X_PLATFORM OR USE_AW_PLATFORM)
+    include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include/dds)
+endif()
 
 # RK AIQ 头文件（仅当 ISP 启用且 RK 平台时）
 if(ENABLE_ISP AND USE_RK_PLATFORM)
@@ -339,13 +424,11 @@ set(VIDEO_SOURCES
 )
 
 # ============================================================================
-# RTSP 推流后端选择：live555（自有封装：include/rtsp + src/rtsp）/ xop
+# 两套独立的 RTSP 推流实现，各自按需参与编译（源码文件始终保留在仓库中）
+#   ENABLE_LIVE555      -> src/rtsp/* + api_video_live555_push.cpp + live555 静态库
+#   ENABLE_RTSP_SERVER  -> api_video_rtsp_push.cpp + librtsp_server.so
 # ============================================================================
-if(USE_LIVE555_RTSP)
-    # ---- live555 实现：include/rtsp + src/rtsp（由 AX_Projec/rtsp 适配的自有封装）----
-    # NO_OPENSSL 必须跟 live555 库编译时一致，否则 TLSState.hh 会强依赖 openssl 头
-    add_definitions(-DUSE_LIVE555_RTSP -DNO_OPENSSL)
-
+if(ENABLE_LIVE555)
     set(LIVE555_INSTALL ${THIRD_PARTY_BASE}/live555/install/root/usr)
 
     # 头文件路径：install 后所有 .hh 合并到 liveMedia/ 子目录
@@ -354,8 +437,6 @@ if(USE_LIVE555_RTSP)
     )
     # 自有 RTSP 封装头文件在 include/rtsp（include/ 已在上方全局 include_directories 中，
     # 代码内以 #include "rtsp/api_xxx.h" 引用）
-
-    # 库搜索路径
     link_directories(${LIVE555_INSTALL}/lib)
 
     list(APPEND VIDEO_SOURCES
@@ -364,18 +445,36 @@ if(USE_LIVE555_RTSP)
         src/rtsp/api_rtsp_server.cpp
         src/api_video_live555_push.cpp
     )
-
-    message(STATUS "RTSP backend: live555 (self-adapted wrapper in include/rtsp + src/rtsp, prebuilt from ${LIVE555_INSTALL})")
+    message(STATUS "live555 RTSP push: ON (prebuilt from ${LIVE555_INSTALL})")
 else()
-    # ---- xop 实现（原方案）----
+    message(STATUS "live555 RTSP push: OFF")
+endif()
+
+if(ENABLE_RTSP_SERVER)
     list(APPEND VIDEO_SOURCES src/api_video_rtsp_push.cpp)
-    message(STATUS "RTSP backend: xop (USE_LIVE555_RTSP=OFF)")
+    message(STATUS "xop RTSP server push: ON (librtsp_server.so)")
+else()
+    message(STATUS "xop RTSP server push: OFF")
 endif()
 
 # 可选模块
 if(ENABLE_ISP)
     list(APPEND VIDEO_SOURCES src/api_rk_isp_manager.cpp)
     message(STATUS "ISP module: included")
+endif()
+
+# AI 推理（am311x 和 mr536/AW 共用 api_shunzao_ai.cpp，接口一致）
+if(USE_AM311X_PLATFORM OR USE_AW_PLATFORM)
+    list(APPEND VIDEO_SOURCES
+        src/api_shunzao_ai.cpp
+        # DDS 发布 AI 测距结果（生成代码 + 发布器封装）
+        src/dds/AIResult.cxx
+        src/dds/AIResultPubSubTypes.cxx
+        src/dds/ai_result_publisher.cpp
+    )
+    message(STATUS "shunzao AI: ON (${PLATFORM_NAME})")
+else()
+    message(STATUS "shunzao AI: OFF (not am311x/aw platform)")
 endif()
 
 if(ENABLE_WEBSOCKETS)
@@ -424,6 +523,25 @@ set(BASE_LIBS
     libringbuffer.so
 )
 
+# mongoose 仅 WebRTC 推流使用
+if(ENABLE_WEBRTC)
+    list(APPEND THIRD_PARTY_LIBS mongoose)
+    set(BASE_LIBS ${BASE_LIBS} libmongoose.so)
+    # mongoose 在 THIRD_PARTY_LIBS 遍历之后才加入，需显式配置 include/link 路径
+    set(mongoose_inc ${THIRD_PARTY_BASE}/mongoose/install/root/usr/include)
+    set(mongoose_lib ${THIRD_PARTY_BASE}/mongoose/install/root/usr/lib)
+    if(EXISTS ${mongoose_inc})
+        include_directories(${mongoose_inc})
+    else()
+        message(WARNING "mongoose include dir not found: ${mongoose_inc}")
+    endif()
+    if(EXISTS ${mongoose_lib})
+        link_directories(${mongoose_lib})
+    else()
+        message(WARNING "mongoose lib dir not found: ${mongoose_lib}")
+    endif()
+endif()
+
 if(USE_AW_PLATFORM)
    set(AW_ISP_LIBS libAWIspApi.so libiniparser.so libisp_af.so libisp_awb.so libisp_gtm.so libisp_iso.so libisp_math.so libisp_pltm.so libisp.so
 		   libisp_ae.so libisp_afs.so libisp_base.so libisp_dev.so libisp_ini.so libisp_md.so libisp_rolloff.so)	
@@ -452,11 +570,12 @@ if(ENABLE_ROS2)
 endif()
 
 # ============================================================================
-# RTSP 后端条件库
+# 两套实现各自的链接依赖，互不相关（默认都为空）
 # ============================================================================
-if(USE_LIVE555_RTSP)
+set(RTSP_BACKEND_LIBS)
+if(ENABLE_LIVE555)
     # live555 预编译静态库（4 个 .a 有循环依赖，用 start-group 包裹）
-    set(RTSP_BACKEND_LIBS
+    list(APPEND RTSP_BACKEND_LIBS
         -Wl,--start-group
         liveMedia.a
         BasicUsageEnvironment.a
@@ -466,11 +585,9 @@ if(USE_LIVE555_RTSP)
         rt              # live555 BasicTaskScheduler 定时器
         resolv          # live555 DNS 解析
     )
-else()
-    # xop 动态库
-    set(RTSP_BACKEND_LIBS
-        librtsp_server.so
-    )
+endif()
+if(ENABLE_RTSP_SERVER)
+    list(APPEND RTSP_BACKEND_LIBS librtsp_server.so)
 endif()
 
 # 合并所有库
@@ -483,8 +600,45 @@ set(ALL_LIBS
     ${RTSP_BACKEND_LIBS}
     ${MP4_RECORD_LIBS}
     ${WEBRTC_LIBS}
-
 )
+
+# ============================================================================
+# AI 推理库链接（am311x 与 mr536/AW 库名不同，按平台选择）
+#   am311x: libshunzao_ai.so 已静态链入 api(AMNN驱动) + api_rgb(stb_image) + api_ddr(DDR)，
+#           运行时仅依赖 OpenCV / zlib（板端已带 .so）
+#   mr536 : shunzao_ai_lib -> NBGlinker(NPU驱动) + VIPhal(VIP硬件抽象层)
+# ============================================================================
+# 公共依赖：OpenCV + zlib + libpng（两个平台的 AI 库都依赖）
+list(APPEND ALL_LIBS
+    ${OPENCV_CORE_SO}
+    ${OPENCV_IMGPROC_SO}
+    ${OPENCV_IMGCODECS_SO}
+    ${OPENCV_HIGHGUI_SO}
+    ${ZLIB_SO}
+    ${LIBPNG_SO}
+)
+
+# 平台差异：AI 推理引擎库 + 测距库（两个平台的库文件及依赖可能不同，各自维护）
+#   am311x: shunzao_ai + distance_detection（测距库后续替换为 am311x 版本）
+#   mr536 : shunzao_ai_lib + NBGlinker + VIPhal + distance_detection
+if(USE_AM311X_PLATFORM)
+    list(APPEND ALL_LIBS
+        shunzao_ai
+        distance_detection
+    )
+elseif(USE_AW_PLATFORM)
+    list(APPEND ALL_LIBS
+        shunzao_ai_lib
+        NBGlinker
+        VIPhal
+        distance_detection
+    )
+endif()
+
+# Fast-DDS 运行时依赖（video 发布 AI 测距结果；imported target 自动携带头文件路径）
+if(USE_AM311X_PLATFORM OR USE_AW_PLATFORM)
+    list(APPEND ALL_LIBS fastrtps fastcdr)
+endif()
 
 # ============================================================================
 # 构建目标
@@ -494,6 +648,16 @@ add_executable(video ${VIDEO_SOURCES})
 foreach(lib ${ALL_LIBS})
     target_link_libraries(video ${lib})
 endforeach()
+
+# DDS 订阅验证程序（独立可执行文件，不链接进 video，板端与 video 同跑验证）
+if(USE_AM311X_PLATFORM OR USE_AW_PLATFORM)
+    add_executable(ai_result_subscriber
+        src/dds/ai_result_subscriber.cpp
+        src/dds/AIResult.cxx
+        src/dds/AIResultPubSubTypes.cxx
+    )
+    target_link_libraries(ai_result_subscriber fastrtps fastcdr)
+endif()
 
 # ============================================================================
 # 安装配置
@@ -515,6 +679,31 @@ install(DIRECTORY ${CMAKE_SOURCE_DIR}/conf
     FILES_MATCHING
     PATTERN "*.toml"
 )
+# AI 模型配置安装到 /etc/conf/models.json（按平台选择对应的配置文件）。
+# 模型文件（*.bin/*.config/*.nb）较大，不打包进 rootfs，通过 adb 推送到板端 /etc/conf/model/。
+if(USE_AM311X_PLATFORM)
+    install(FILES ${CMAKE_SOURCE_DIR}/conf/models_am311x.json
+        DESTINATION ${CMAKE_INSTALL_PREFIX}/etc/conf
+        RENAME models.json
+    )
+elseif(USE_AW_PLATFORM)
+    install(FILES ${CMAKE_SOURCE_DIR}/conf/models_mr536.json
+        DESTINATION ${CMAKE_INSTALL_PREFIX}/etc/conf
+        RENAME models.json
+    )
+endif()
+# 测距配置文件（am311x 与 mr536 共用）：distance_config.json 及标定数据
+if(USE_AM311X_PLATFORM OR USE_AW_PLATFORM)
+    install(FILES
+        ${CMAKE_SOURCE_DIR}/conf/distance_config.json
+        ${CMAKE_SOURCE_DIR}/conf/distance_table
+        ${CMAKE_SOURCE_DIR}/conf/size_ranges.json
+        ${CMAKE_SOURCE_DIR}/conf/calib_intrix_new.json
+        ${CMAKE_SOURCE_DIR}/conf/mapx_640x480
+        ${CMAKE_SOURCE_DIR}/conf/mapy_640x480
+        DESTINATION ${CMAKE_INSTALL_PREFIX}/etc/conf
+    )
+endif()
 
 # 脚本文件
 set(INSTALL_SCRIPTS
@@ -557,6 +746,37 @@ install(TARGETS video
     RUNTIME DESTINATION ${CMAKE_INSTALL_PREFIX}/usr/bin
 )
 
+# AI 推理库安装到 rootfs（video 运行时 DT_NEEDED 依赖）
+install(DIRECTORY ${SHUNZAO_AI_DIR}/lib/
+    DESTINATION ${CMAKE_INSTALL_PREFIX}/usr/lib
+    FILES_MATCHING PATTERN "*.so*")
+
+# OpenCV / zlib / libpng 安装到 rootfs
+install(FILES
+    ${OPENCV_CORE_SO}
+    ${OPENCV_IMGPROC_SO}
+    ${OPENCV_IMGCODECS_SO}
+    ${OPENCV_HIGHGUI_SO}
+    ${ZLIB_SO}
+    ${LIBPNG_SO}
+    DESTINATION ${CMAKE_INSTALL_PREFIX}/usr/lib
+)
+
+# DDS 订阅程序 + Fast-DDS 运行时库安装到 rootfs（video / subscriber 运行时 DT_NEEDED 依赖）
+if(USE_AM311X_PLATFORM OR USE_AW_PLATFORM)
+    install(TARGETS ai_result_subscriber
+        RUNTIME DESTINATION ${CMAKE_INSTALL_PREFIX}/usr/bin
+    )
+    install(DIRECTORY ${THIRD_PARTY_BASE}/Fast-DDS/install/root/usr/lib/
+        DESTINATION ${CMAKE_INSTALL_PREFIX}/usr/lib FILES_MATCHING PATTERN "*.so*")
+    install(DIRECTORY ${THIRD_PARTY_BASE}/Fast-CDR/install/root/usr/lib/
+        DESTINATION ${CMAKE_INSTALL_PREFIX}/usr/lib FILES_MATCHING PATTERN "*.so*")
+    install(DIRECTORY ${THIRD_PARTY_BASE}/tinyxml2/install/root/usr/lib/
+        DESTINATION ${CMAKE_INSTALL_PREFIX}/usr/lib FILES_MATCHING PATTERN "*.so*")
+    install(DIRECTORY ${THIRD_PARTY_BASE}/foonathan_memory_vendor/install/root/usr/lib/
+        DESTINATION ${CMAKE_INSTALL_PREFIX}/usr/lib FILES_MATCHING PATTERN "*.so*")
+endif()
+
 # ============================================================================
 # 配置总结
 # ============================================================================
@@ -572,6 +792,8 @@ message(STATUS "")
 message(STATUS "  Features:")
 message(STATUS "    ISP:          ${ENABLE_ISP}")
 message(STATUS "    WebSocket:    ${ENABLE_WEBSOCKETS}")
+message(STATUS "    live555:      ${ENABLE_LIVE555}")
+message(STATUS "    RTSP server:  ${ENABLE_RTSP_SERVER}")
 message(STATUS "    Iceoryx:      ${ENABLE_ICEORYX}")
 message(STATUS "    MP4 Record:   ${ENABLE_MP4_RECORD}")
 message(STATUS "    WebRTC:       ${ENABLE_WEBRTC}")

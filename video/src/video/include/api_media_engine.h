@@ -11,9 +11,9 @@
 #include "api_video_capture_broadcaster.h"
 #include "api_video_encode_broadcaster.h"
 #include "api_video_push.h"
-#if defined(USE_LIVE555_RTSP)
+#if defined(ENABLE_LIVE555)
 #include "api_video_live555_push.h"
-#else
+#elif defined(ENABLE_RTSP_SERVER)
 #include "api_video_rtsp_push.h"
 #endif
 #if defined(ENABLE_WEBRTC)
@@ -128,7 +128,8 @@ namespace ecovacs
         std::shared_ptr<VideoPush> video_push_;
     };
 
-     // 视频推流rtsp元件
+#if defined(ENABLE_LIVE555) || defined(ENABLE_RTSP_SERVER)
+     // 视频推流rtsp元件（live555 或 xop，两套实现共用一个槽位）
     class VideoRtspPushElement
     {
     public:
@@ -140,12 +141,13 @@ namespace ecovacs
         VideoRtspPushElement &operator=(const VideoRtspPushElement &) = delete;
 
     public:
-#if defined(USE_LIVE555_RTSP)
+#if defined(ENABLE_LIVE555)
         std::shared_ptr<VideoLive555Push> video_push_;
 #else
         std::shared_ptr<VideoRtspPush> video_push_;
 #endif
     };
+#endif  // ENABLE_LIVE555 || ENABLE_RTSP_SERVER
 
 #if defined(ENABLE_WEBRTC)
     // 视频推流官方裁剪栈 webrtc 元件
@@ -281,7 +283,9 @@ namespace ecovacs
         // 推流相关
         std::unique_ptr<VideoH264EncodeElement> video_encode_element_;
         std::unique_ptr<VideoPushElement> video_push_element_;
+#if defined(ENABLE_LIVE555) || defined(ENABLE_RTSP_SERVER)
         std::unique_ptr<VideoRtspPushElement> video_rtsp_push_element_;
+#endif
 #if defined(ENABLE_WEBRTC)
     std::unique_ptr<VideoWebrtcPushElement> video_webrtc_push_element_;
 #endif

@@ -62,6 +62,7 @@ namespace ecovacs
             std::lock_guard<std::mutex> guard(api_lock_);
             saveThread_ = std::thread([this]
                                       {
+                video_common::SetThreadName("raw_save");
                 while (SaveProcess())
                 {
                     // 线程内已有 sleep

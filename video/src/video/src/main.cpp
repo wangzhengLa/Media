@@ -675,6 +675,8 @@ static void remove_pid_file()
 
 int main(int argc, char **argv)
 {
+    // Do not name the main thread: on Linux its comm is the process name,
+    // so pthread_setname_np() here would rename the whole process.
     // ========== PID 文件检查 ==========
     g_pid_fd = create_pid_file();
     if (g_pid_fd < 0)

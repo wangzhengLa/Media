@@ -211,6 +211,7 @@ namespace ecovacs
 
     void WebSocketServer::ServerThread()
     {
+        video_common::SetThreadName("ws_srv");
         ump_info("WebSocket server thread started\n");
 
         s_instance = this;

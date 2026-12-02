@@ -216,6 +216,7 @@ ExternalVideoTrackSource::ExternalVideoTrackSource(uint32_t width, uint32_t heig
                  .build();
     uint32_t interval_ms = fps_ > 0 ? 1000u / fps_ : 100u;
     feeder_ = std::thread([this, interval_ms]() {
+        ump_common::SetThreadName("wt_feeder");
         while (!quit_) {
             source_.PushFrame(*black_);
             std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));

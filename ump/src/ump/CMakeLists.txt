@@ -14,6 +14,8 @@ endif()
 # ============================================================================
 # 全局编译选项（关键修改）
 # ============================================================================
+# Make ump_common::SetThreadName() available in every C++ TU of this library.
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -include ${CMAKE_CURRENT_SOURCE_DIR}/include/thread_util.h")
 add_definitions(-DBOOST_STACKTRACE_USE_BACKTRACE)
 
 # 基础编译标志

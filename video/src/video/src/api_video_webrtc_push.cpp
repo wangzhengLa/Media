@@ -1,4 +1,5 @@
 #include "api_video_webrtc_push.h"
+#include "thread_util.h"
 
 #include <log.h>
 #include "osp.h"
@@ -33,7 +34,7 @@
 namespace ecovacs
 {
     // ---- Audio pipeline constants (mirror RTSP push) ----
-    static constexpr int AUDIO_RING_BUFFER_SIZE = 65536;   // 64KB, power of 2
+    static constexpr int AUDIO_RING_BUFFER_SIZE = 8192;    // 8KB, power of 2 (~25 frames / 250ms @ 16kHz)
     static constexpr int AUDIO_INPUT_RATE = 16000;          // ALSA capture rate
     static constexpr int AUDIO_OUTPUT_RATE = 8000;          // G.711 output rate
     static constexpr int AUDIO_INPUT_CHANNELS = 1;          // capture mono
@@ -80,11 +81,11 @@ namespace ecovacs
     }
 
     int32_t VideoWebrtcPush::Init() {
-        if (IPC_INTELLI_SOK != IntelliBufCreate(&h264_buf_hndl_, 30)) {
+        if (IPC_INTELLI_SOK != IntelliBufCreate(&h264_buf_hndl_, kH264QueueSize)) {
             ump_error("[webrtc] IntelliBufCreate failed\n");
             return -1;
         }
-        for (int i = 0; i < 30; ++i) {
+        for (int i = 0; i < kH264QueueSize; ++i) {
             if (IPC_INTELLI_SOK != IntelliPutBuffer(&h264_buf_hndl_, &h264_buf_[i], IPC_INTELLI_EMPTY_BUFFER_FLAG)) {
                 ump_error("[webrtc] IntelliPutBuffer failed for idx %d\n", i);
                 IntelliBufDelete(&h264_buf_hndl_);
@@ -112,6 +113,17 @@ namespace ecovacs
         }
         quit_.store(false, std::memory_order_release);
 
+        // Create the SPSC ring buffer BEFORE transport_->Start(), because
+        // Start() launches MixThread which calls OnAudioFrame() every 10ms
+        // (even with no viewers, AudioMixer outputs silence frames).  A null
+        // recv_audio_rb_ in OnAudioFrame would dereference nullptr and crash.
+        recv_audio_rb_ = ringbuffer_create(kPcmRingBufferSize);
+        if (!recv_audio_rb_) {
+            ump_error("[webrtc-audio] failed to create PCM ring buffer\n");
+            push_started_.store(false, std::memory_order_release);
+            return -1;
+        }
+
         WebrtcTransportConfig tcfg;
         tcfg.signaling_url = config_.signaling_url;
         tcfg.stun_url = config_.stun_url;
@@ -128,7 +140,9 @@ namespace ecovacs
         transport_ = WebrtcTransport::Create();
         if (!transport_) {
             ump_error("[webrtc] WebrtcTransport::Create failed\n");
-            push_started_.store(false);
+            ringbuffer_destroy(recv_audio_rb_);
+            recv_audio_rb_ = nullptr;
+            push_started_.store(false, std::memory_order_release);
             return -1;
         }
         transport_->Init(tcfg);
@@ -140,17 +154,21 @@ namespace ecovacs
         if (transport_->Start() != 0) {
             ump_error("[webrtc] transport Start failed\n");
             transport_.reset();
-            push_started_.store(false);
+            ringbuffer_destroy(recv_audio_rb_);
+            recv_audio_rb_ = nullptr;
+            push_started_.store(false, std::memory_order_release);
             return -1;
         }
 
-        // Start audio capture + encode pipeline (device -> browser).
-        if (AudioStart() != 0) {
-            ump_warn("[webrtc] audio start failed, running video-only\n");
-        }
+        // Start in VIDEO-ONLY mode: do NOT call AudioStart() here so the
+        // capture / AEC / G.711 pipeline stays idle (saves CPU).  The browser
+        // still negotiates an audio m-line, but ExternalAudioEncoder emits
+        // silence when its queue is empty, so the browser hears nothing.
+        // Two-way audio is enabled on demand via StartAudioCall().
 
         // Drain thread: pull H264 frames from the queue and feed the transport.
         send_thread_ = std::thread([this] {
+            video_common::SetThreadName("wt_h264_send");
             while (!quit_.load(std::memory_order_acquire)) {
                 TH264Buffer* f = DequeueLatestFrame();
                 if (f && f->h264_frame) {
@@ -167,7 +185,14 @@ namespace ecovacs
         });
 
         // Receive-side audio thread: forwards mixed PCM to the audio module.
+        // The ring buffer was created above (before transport_->Start()).
         recv_audio_thread_ = std::thread(&VideoWebrtcPush::RecvAudioThread, this);
+
+        // Async audio-call control thread: serializes StartAudioCall/StopAudioCall
+        // so the ump signaling thread never blocks on ALSA open/close.
+        audio_ctrl_quit_.store(false, std::memory_order_release);
+        audio_call_target_.store(false, std::memory_order_release);
+        audio_ctrl_thread_ = std::thread(&VideoWebrtcPush::AudioCtrlThreadFunc, this);
 
         return 0;
     }
@@ -177,19 +202,30 @@ namespace ecovacs
         if (!push_started_.compare_exchange_strong(expected, false, std::memory_order_acq_rel))
             return 0;
         quit_.store(true, std::memory_order_release);
+        // Request the control thread to bring audio down, then ask it to
+        // exit.  State is owned by the control thread; we don't flip
+        // audio_call_enabled_ directly here.
+        audio_call_target_.store(false, std::memory_order_release);
+        audio_ctrl_quit_.store(true, std::memory_order_release);
+        audio_ctrl_cv_.notify_all();
+        if (audio_ctrl_thread_.joinable()) audio_ctrl_thread_.join();
+        // The control thread's final StopAudioCall() already ran AudioStop();
+        // keep a redundant call for safety (it is idempotent).
         AudioStop();
         if (send_thread_.joinable()) send_thread_.join();
-        recv_audio_q_cv_.notify_all();  // wake RecvAudioThread so it sees quit_
+        // RecvAudioThread checks quit_ every mg_mgr_poll() tick (≤10 ms), so
+        // no explicit wakeup is needed.
         if (recv_audio_thread_.joinable()) recv_audio_thread_.join();
         if (transport_) { transport_->Stop(); transport_.reset(); }
 
-        // Cleanup receive-side resources.  recv_audio_sock_ is owned by
-        // RecvAudioThread and closed when it exits, so we only clear the
-        // PCM queue here.
-        {
-            std::lock_guard<std::mutex> lk(recv_audio_q_mu_);
-            std::queue<PcmFrame> empty;
-            std::swap(recv_audio_q_, empty);
+        // Cleanup receive-side resources.  The mongoose connection (recv_audio_conn_)
+        // and event manager are owned by RecvAudioThread and freed when it exits.
+        // The PCM ring buffer is SPSC: its producer (ump's MixThread) was
+        // stopped by transport_->Stop() above, and its consumer
+        // (RecvAudioThread) has joined, so no thread is touching it now.
+        if (recv_audio_rb_) {
+            ringbuffer_destroy(recv_audio_rb_);
+            recv_audio_rb_ = nullptr;
         }
         {
             std::lock_guard<std::mutex> vlk(recv_video_mu_);
@@ -198,6 +234,51 @@ namespace ecovacs
         }
 
         return 0;
+    }
+
+    int32_t VideoWebrtcPush::StartAudioCall() {
+        // Video push must be running; otherwise there is no PeerConnection to
+        // carry the audio (and OnAudioFrame / RecvAudioThread are not up).
+        if (!push_started_.load(std::memory_order_acquire)) {
+            ump_warn("[webrtc-audio] StartAudioCall ignored: push not started\n");
+            return -1;
+        }
+        // Idempotent: if already in a call, do nothing.
+        bool expected = false;
+        if (!audio_call_enabled_.compare_exchange_strong(expected, true,
+                std::memory_order_acq_rel)) {
+            ump_info("[webrtc-audio] StartAudioCall: already in call\n");
+            return 0;
+        }
+
+        // Uplink (device -> browser): start ALSA capture + AEC + G.711.
+        // On failure, roll back the gate so we stay in video-only mode.
+        // No per-attempt log here: the ctrl thread retries every 50 ms and
+        // emits a throttled ump_warn (~once per second) as the user-visible
+        // signal when AudioStart keeps failing.
+        if (AudioStart() != 0) {
+            audio_call_enabled_.store(false, std::memory_order_release);
+            return -1;
+        }
+        // NOTE: do NOT ringbuffer_reset(recv_audio_rb_) here.  OnAudioFrame
+        // may be writing concurrently (gate just opened) and RecvAudioThread
+        // is reading — ringbuffer_reset requires exclusive access and would
+        // race.  Stale frames are handled by DrainAudioQueueToLatest().
+        ump_info("[webrtc-audio] two-way audio call started\n");
+        return 0;
+    }
+
+    void VideoWebrtcPush::StopAudioCall() {
+        // Idempotent: if not in a call, do nothing.
+        if (!audio_call_enabled_.exchange(false, std::memory_order_acq_rel)) {
+            return;
+        }
+        // Uplink: stop capture -> SendAudioFrame is no longer called ->
+        // ExternalAudioEncoder emits silence -> browser hears nothing.
+        AudioStop();
+        // NOTE: do NOT ringbuffer_reset(recv_audio_rb_) here (same race as
+        // above — OnAudioFrame may still be in-flight from the ump thread).
+        ump_info("[webrtc-audio] two-way audio call stopped, back to video-only\n");
     }
 
     void VideoWebrtcPush::OnFrame(video_common::EncodedImageBuffer* img,
@@ -307,6 +388,77 @@ namespace ecovacs
         ump_info("[webrtc] viewer (peer_id=%s) disconnected\n", peer_id.c_str());
     }
 
+    void VideoWebrtcPush::OnAudioCallStateChanged(bool enable) {
+        // Runs on the ump signaling thread (inside HandleOffer).  Must NOT
+        // block — the SDP answer has not been created yet.  Just record the
+        // desired state and wake the dedicated control thread.
+        ump_info("[webrtc-audio] aggregated audio call state -> %s (async)\n",
+                 enable ? "ON" : "OFF");
+        audio_call_target_.store(enable, std::memory_order_release);
+        // notify_one does not require the mutex to be held; the control
+        // thread's wait_for has a 100 ms timeout as a fallback against any
+        // lost wakeup, so worst-case latency is 100 ms.
+        audio_ctrl_cv_.notify_one();
+    }
+
+    void VideoWebrtcPush::AudioCtrlThreadFunc() {
+        video_common::SetThreadName("wt_audio_ctrl");
+        // Drive audio_call_enabled_ to match audio_call_target_.  We compare
+        // the *desired* target against the *actually applied* enabled flag
+        // (NOT a cached last_target), because the target may change while
+        // AudioStart()/AudioStop() is running (ALSA open/close takes ~200ms).
+        while (!audio_ctrl_quit_.load(std::memory_order_acquire)) {
+            bool target  = audio_call_target_.load(std::memory_order_acquire);
+            bool enabled = audio_call_enabled_.load(std::memory_order_acquire);
+
+            if (target == enabled) {
+                // State already matches: wait for a change or quit.
+                std::unique_lock<std::mutex> lk(audio_ctrl_mu_);
+                audio_ctrl_cv_.wait_for(lk, std::chrono::milliseconds(100), [this] {
+                    return audio_ctrl_quit_.load(std::memory_order_acquire) ||
+                           audio_call_target_.load(std::memory_order_acquire) !=
+                               audio_call_enabled_.load(std::memory_order_acquire);
+                });
+            } else {
+                // Apply the target state.  StartAudioCall/StopAudioCall are
+                // idempotent and serialized by this single thread.
+                int rc = 0;
+                if (target) {
+                    rc = StartAudioCall();
+                } else {
+                    StopAudioCall();
+                }
+                bool now_enabled = audio_call_enabled_.load(std::memory_order_acquire);
+                if (audio_call_target_.load(std::memory_order_acquire) == now_enabled) {
+                    // Applied successfully.
+                    continue;
+                }
+                // Failed to apply (e.g. ALSA busy).  Retry with backoff.
+                // We MUST NOT flip audio_call_target_ here: ump owns the
+                // audio-call state and only ump may change the target.
+                // Silently resetting target to false would desync us from
+                // ump's audio_call_state_ (ump keeps reporting "in call"
+                // while the device stays muted, with no recovery until the
+                // next mode switch or an ICE flicker).  Keeping target ==
+                // ump's intent means the next retry succeeds as soon as
+                // ALSA becomes available again, fully self-healing.
+                if (target) {
+                    // Throttle the log: ~once per second.  A function-local
+                    // static is sufficient — there is a single push instance
+                    // and this counter has no effect on control logic.
+                    static uint32_t fail_cnt = 0;
+                    if (++fail_cnt % 20 == 1) {
+                        ump_warn("[webrtc-audio] AudioStart failed %u times, retrying in 50ms\n",
+                                 fail_cnt);
+                    }
+                }
+                usleep(50000);  // 50 ms retry backoff
+            }
+        }
+        // Final cleanup on exit: make sure audio is stopped.
+        StopAudioCall();
+    }
+
     // =====================================================================
     //  Audio pipeline (device -> browser)
     //  ALSA @16kHz mono -> ringbuffer -> resample 16k->8k -> G.711 A-law
@@ -406,6 +558,7 @@ namespace ecovacs
         audio_running_.store(true, std::memory_order_release);
         std::lock_guard<std::mutex> guard(audio_mutex_);
         audio_thread_ = std::thread([this] {
+            video_common::SetThreadName("wt_cap_audio");
             while (AudioPushProcess()) {}
         });
         return 0;
@@ -465,6 +618,9 @@ namespace ecovacs
 
     bool VideoWebrtcPush::AudioPushProcess() {
         if (audio_quit_.load(std::memory_order_acquire)) return false;
+        // Uplink gate: if the call was stopped while the capture thread is
+        // still winding down, drop frames instead of sending real audio.
+        if (!audio_call_enabled_.load(std::memory_order_acquire)) return true;
 
         // 10ms @ 16kHz mono = 160 samples = 320 bytes
         const uint32_t frame_bytes = AUDIO_INPUT_RATE * AUDIO_FRAME_MS * 2 / 1000;
@@ -535,174 +691,256 @@ namespace ecovacs
                                        const int16_t* pcm, size_t samples,
                                        int sample_rate, int channels) {
         if (!pcm || samples == 0) return;
+        // Video-only mode: drop all received PCM so nothing is forwarded to
+        // the audio module.  The gate is checked before the ring-buffer write
+        // to avoid even touching the producer side.
+        if (!audio_call_enabled_.load(std::memory_order_acquire)) return;
+        // Guard: recv_audio_rb_ is created before transport_->Start() but a
+        // defensive null check keeps this callback crash-free if the startup
+        // ordering ever changes.
+        if (!recv_audio_rb_) return;
         (void)peer_id;
-        // The header sent to the audio module hardcodes 48kHz mono.  Warn
-        // (throttled) if the ump layer ever changes the format so the
+        // The ring buffer uses a fixed frame size (480 samples @ 48kHz mono).
+        // Warn (throttled) if the ump layer ever changes the format so the
         // mismatch is visible instead of silently mis-playing.
-        if (sample_rate != 48000 || channels != 1) {
+        if (sample_rate != 48000 || channels != 1 || samples != kPcmFrameSamples) {
             static std::atomic<uint32_t> warn_cnt{0};
             if (warn_cnt.fetch_add(1, std::memory_order_relaxed) % 500 == 0)
-                ump_warn("[webrtc-audio] unexpected PCM format rate=%d ch=%d (expected 48000/1)\n",
-                         sample_rate, channels);
+                ump_warn("[webrtc-audio] unexpected PCM format peer=%s rate=%d ch=%d samples=%zu (expected 48000/1/480)\n",
+                         peer_id.c_str(), sample_rate, channels, samples);
+            return;  // skip frames that don't match the fixed ring-buffer slot
         }
         // The ump layer already mixed all viewers' audio via AudioMixer.
-        // We only enqueue the mixed PCM here; the actual TCP send to the
-        // audio module happens in RecvAudioThread() so this callback
-        // (invoked from ump's MixThread every 10ms) can never block on
-        // network I/O.
-        PcmFrame frame;
-        frame.samples.assign(pcm, pcm + samples);
-        std::lock_guard<std::mutex> lk(recv_audio_q_mu_);
-        if (recv_audio_q_.size() >= kPcmQueueMax)
-            recv_audio_q_.pop();  // drop oldest to stay real-time
-        recv_audio_q_.push(std::move(frame));
-        recv_audio_q_cv_.notify_one();
+        // Write the mixed PCM into the SPSC lock-free ring buffer; the actual
+        // TCP send to the audio module happens in RecvAudioThread().  This
+        // callback (invoked from ump's MixThread every 10ms) never blocks:
+        // ringbuffer_put only touches write_pos (the producer's exclusive
+        // field).  When the buffer is full we drop the NEWEST frame — this is
+        // the only safe choice for the producer, since ringbuffer_get writes
+        // read_pos (the consumer's exclusive field) and doing that here would
+        // violate the SPSC single-writer invariant.  The 4 KB buffer caps the
+        // resulting lag at ~40 ms, and the consumer clears any backlog as soon
+        // as it recovers, so the lag is self-healing.
+        if (ringbuffer_space_left(recv_audio_rb_) >= kPcmFrameBytes)
+            ringbuffer_put(recv_audio_rb_, reinterpret_cast<const char*>(pcm),
+                           kPcmFrameBytes);
     }
 
     void VideoWebrtcPush::RecvAudioThread() {
-        static constexpr const char* AUDIO_MODULE_HOST = "127.0.0.1";
-        static constexpr int AUDIO_MODULE_PORT = 8888;
-        static constexpr int kConnectTimeoutMs = 500;
-        static constexpr int kIoTimeoutMs = 500;       // per-call poll / recv timeout
-        static constexpr int kSendDeadlineMs = 1000;   // hard cap for one send_all()
-        static constexpr int kReconnectBackoffMs = 300;
-        const char* kHeader = "{\"format\":\"pcm\",\"audio_type\":1,\"rate\":48000,"
-                              "\"bits_depth\":16,\"channel\":1,\"endian\":0,\"sign\":1,"
-                              "\"float\":0,\"cli_type\":\"call\"}\n";
-        const size_t kHeaderLen = strlen(kHeader);
+        video_common::SetThreadName("wt_recv_audio");
         using clock = std::chrono::steady_clock;
+        // Initialize the mongoose event manager.  All mg_* calls for the
+        // audio-module connection happen in this thread (mongoose is single-
+        // threaded; the PCM queue is the only cross-thread boundary).
+        mg_mgr_init(&recv_audio_mgr_, this);
 
-        // Send all bytes; returns false on hard failure (connection broken or
-        // deadline exceeded).  Uses MSG_DONTWAIT per call so SO_SNDTIMEO is
-        // irrelevant; EAGAIN waits via poll(POLLOUT) up to the deadline.
-        auto send_all = [](int fd, const void* buf, size_t len) -> bool {
-            const uint8_t* p = static_cast<const uint8_t*>(buf);
-            const auto deadline = clock::now() + std::chrono::milliseconds(kSendDeadlineMs);
-            size_t off = 0;
-            while (off < len) {
-                ssize_t n = send(fd, p + off, len - off, MSG_NOSIGNAL | MSG_DONTWAIT);
-                if (n > 0) { off += (size_t)n; continue; }
-                if (n < 0 && errno == EINTR) continue;
-                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    auto now = clock::now();
-                    if (now >= deadline) return false;
-                    int remain = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
-                                     deadline - now).count();
-                    struct pollfd pfd{fd, POLLOUT, 0};
-                    if (poll(&pfd, 1, remain) <= 0) return false;
-                    if (!(pfd.revents & POLLOUT)) return false;  // POLLERR / POLLHUP
-                    continue;
-                }
-                return false;  // EPIPE / ECONNRESET / other hard error
-            }
-            return true;
-        };
-
-        // connect() with timeout via non-blocking socket + poll(POLLOUT).
-        auto connect_module = [&]() -> int {
-            int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-            if (fd < 0) return -1;
-            struct sockaddr_in addr;
-            memset(&addr, 0, sizeof(addr));
-            addr.sin_family = AF_INET;
-            addr.sin_port = htons(AUDIO_MODULE_PORT);
-            inet_pton(AF_INET, AUDIO_MODULE_HOST, &addr.sin_addr);
-            int rc = connect(fd, (struct sockaddr*)&addr, sizeof(addr));
-            if (rc < 0 && errno != EINPROGRESS) { close(fd); return -1; }
-            if (rc < 0) {
-                struct pollfd pfd{fd, POLLOUT, 0};
-                if (poll(&pfd, 1, kConnectTimeoutMs) <= 0) { close(fd); return -1; }
-                int err = 0; socklen_t elen = sizeof(err);
-                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) < 0 || err) {
-                    close(fd); return -1;
-                }
-            }
-            // Switch back to blocking so SO_RCVTIMEO limits the ack recv().
-            // send_all() still uses MSG_DONTWAIT per call, so send never blocks.
-            int fl = fcntl(fd, F_GETFL, 0);
-            if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) < 0) {
-                close(fd); return -1;
-            }
-            struct timeval tv{0, kIoTimeoutMs * 1000};
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-            // Send header (loop for partial writes).
-            if (!send_all(fd, kHeader, kHeaderLen)) { close(fd); return -1; }
-
-            // Wait for the audio module's {"ret":"ok"} ack before sending PCM.
-            // Loop-read because a single recv() may return a partial JSON.
-            // Stop as soon as we see "}" so a {"ret":"fail"} response does
-            // not block the full SO_RCVTIMEO waiting for more data.
-            char ack[128] = {0};
-            size_t got = 0;
-            bool ok = false;
-            while (got < sizeof(ack) - 1) {
-                ssize_t rn = recv(fd, ack + got, sizeof(ack) - 1 - got, 0);
-                if (rn <= 0) break;
-                got += (size_t)rn;
-                ack[got] = '\0';
-                if (strstr(ack, "\"ret\":\"ok\"")) { ok = true; break; }
-                if (strchr(ack, '}')) break;  // complete (failed) response, no more data
-            }
-            if (!ok) {
-                ump_warn("[webrtc-audio] audio module ack unexpected: %s\n", ack);
-                close(fd); return -1;
-            }
-            ump_info("[webrtc-audio] audio module connected, ack ok\n");
-            return fd;
-        };
-
-        // Drop all but the latest queued frame.  Used after a send stall so
-        // we don't dump ~100ms of stale PCM at once when the link recovers.
-        auto drain_to_latest = [this]() {
-            std::lock_guard<std::mutex> lk(recv_audio_q_mu_);
-            while (recv_audio_q_.size() > 1) recv_audio_q_.pop();
-        };
-
-        bool reconnect_backoff = false;
         while (!quit_.load(std::memory_order_acquire)) {
-            PcmFrame frame;
-            {
-                std::unique_lock<std::mutex> lk(recv_audio_q_mu_);
-                recv_audio_q_cv_.wait_for(lk, std::chrono::milliseconds(100), [this] {
-                    return quit_.load(std::memory_order_acquire) || !recv_audio_q_.empty();
-                });
-                if (quit_.load(std::memory_order_acquire)) break;
-                if (recv_audio_q_.empty()) continue;
-                frame = std::move(recv_audio_q_.front());
-                recv_audio_q_.pop();
-            }
-            if (frame.samples.empty()) continue;
+            auto now = clock::now();
 
-            if (reconnect_backoff) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(kReconnectBackoffMs));
-                reconnect_backoff = false;
-            }
-            if (quit_.load(std::memory_order_acquire)) break;
-
-            if (recv_audio_sock_ < 0) {
-                recv_audio_sock_ = connect_module();
-                if (recv_audio_sock_ < 0) {
-                    // Connect failed — drop stale frames so we don't dump
-                    // ~100ms of old PCM in a burst once the link recovers.
-                    reconnect_backoff = true;
-                    drain_to_latest();
-                    continue;
+            // (Re)connect to the audio module when disconnected and the
+            // backoff period has elapsed.
+            if (recv_audio_state_ == AudioConnState::kDisconnected) {
+                if (now >= recv_audio_next_reconnect_) {
+                    char addr[64];
+                    snprintf(addr, sizeof(addr), "tcp://%s:%d",
+                             kAudioModuleHost, kAudioModulePort);
+                    recv_audio_conn_ = mg_connect(&recv_audio_mgr_, addr,
+                                                  AudioModuleMgHandler);
+                    if (recv_audio_conn_) {
+                        recv_audio_conn_->user_data = this;
+                        recv_audio_state_ = AudioConnState::kConnecting;
+                        recv_audio_state_since_ = now;
+                    } else {
+                        recv_audio_next_reconnect_ = now +
+                            std::chrono::milliseconds(kReconnectBackoffMs);
+                    }
                 }
             }
 
-            const size_t bytes = frame.samples.size() * sizeof(int16_t);
-            const uint8_t* p = reinterpret_cast<const uint8_t*>(frame.samples.data());
-            if (!send_all(recv_audio_sock_, p, bytes)) {
-                close(recv_audio_sock_);
-                recv_audio_sock_ = -1;
-                reconnect_backoff = true;
-                drain_to_latest();
+            // Connect timeout: abandon the attempt if MG_EV_CONNECT never
+            // arrives (e.g. listen backlog full).  Force-close so the state
+            // machine resets via MG_EV_CLOSE.  Reset the timestamp so we
+            // don't log repeatedly while waiting for CLOSE.
+            if (recv_audio_state_ == AudioConnState::kConnecting &&
+                now - recv_audio_state_since_ >
+                    std::chrono::milliseconds(kAudioLinkTimeoutMs)) {
+                ump_warn("[webrtc-audio] connect to audio module timed out\n");
+                if (recv_audio_conn_)
+                    recv_audio_conn_->flags |= MG_F_CLOSE_IMMEDIATELY;
+                recv_audio_state_since_ = clock::time_point::max();
             }
+
+            // Drive the mongoose event loop.  A 10 ms poll interval keeps
+            // latency low (PCM frames arrive every 10 ms) without burning CPU.
+            mg_mgr_poll(&recv_audio_mgr_, 10);
         }
-        if (recv_audio_sock_ >= 0) {
-            close(recv_audio_sock_);
-            recv_audio_sock_ = -1;
+
+        // Shutdown: close any active connection and free the manager.
+        if (recv_audio_conn_) {
+            recv_audio_conn_->flags |= MG_F_CLOSE_IMMEDIATELY;
+            recv_audio_conn_ = nullptr;
+        }
+        mg_mgr_free(&recv_audio_mgr_);
+    }
+
+    void VideoWebrtcPush::AudioModuleMgHandler(struct mg_connection* nc, int ev,
+                                               void* ev_data) {
+        // mg_mgr_init(&mgr_, this) stores this in mgr->user_data; use it as a
+        // fallback in case nc->user_data is not yet set (e.g. early CLOSE).
+        void* ud = nc->user_data ? nc->user_data : nc->mgr->user_data;
+        if (!ud) return;
+        static_cast<VideoWebrtcPush*>(ud)->AudioModuleEvHandler(nc, ev, ev_data);
+    }
+
+    void VideoWebrtcPush::AudioModuleEvHandler(struct mg_connection* nc, int ev,
+                                               void* ev_data) {
+        using clock = std::chrono::steady_clock;
+        // Ignore events from any connection other than the one we currently
+        // track.  A stale event from an old connection must never perturb the
+        // state of a new one (the CLOSE handler clears recv_audio_conn_).
+        if (nc != recv_audio_conn_) return;
+
+        switch (ev) {
+        case MG_EV_CONNECT: {
+            // ev_data points to an int with the connect() result (0 = success).
+            int* err = static_cast<int*>(ev_data);
+            if (err && *err != 0) {
+                ump_warn("[webrtc-audio] connect to audio module failed: %d\n", *err);
+                // MG_EV_CLOSE will follow and reset state + backoff; don't
+                // duplicate the bookkeeping here.
+                return;
+            }
+            // Connected: send the format header and wait for the ack.
+            mg_send(nc, kAudioModuleHeader, strlen(kAudioModuleHeader));
+            recv_audio_state_ = AudioConnState::kHandshake;
+            recv_audio_state_since_ = clock::now();
+            break;
+        }
+        case MG_EV_RECV: {
+            // Only interpret data while waiting for the handshake ack.
+            // After that the audio module never sends anything back; drop
+            // stray bytes so recv_mbuf cannot grow without bound.
+            if (recv_audio_state_ != AudioConnState::kHandshake) {
+                mbuf_remove(&nc->recv_mbuf, nc->recv_mbuf.len);
+                break;
+            }
+            // Wait for a complete JSON object (closing '}') before deciding.
+            // A partial {"ret":"ok" must NOT be treated as success, otherwise
+            // the trailing bytes leak into recv_mbuf forever.
+            std::string s(nc->recv_mbuf.buf, nc->recv_mbuf.len);
+            auto close_pos = s.find('}');
+            if (close_pos == std::string::npos) break;  // incomplete, wait more
+            if (s.find("\"ret\":\"ok\"") != std::string::npos) {
+                ump_info("[webrtc-audio] audio module connected, ack ok\n");
+                recv_audio_state_ = AudioConnState::kReady;
+                recv_audio_state_since_ = {};  // no pending send yet
+            } else {
+                ump_warn("[webrtc-audio] audio module ack unexpected: %s\n", s.c_str());
+                nc->flags |= MG_F_CLOSE_IMMEDIATELY;
+            }
+            mbuf_remove(&nc->recv_mbuf, close_pos + 1);
+            break;
+        }
+        case MG_EV_SEND: {
+            // mongoose emits MG_EV_SEND after ANY partial write (n != 0),
+            // not only when the buffer drains.  Only a fully drained send
+            // buffer means the peer is keeping up; a slow peer consuming a
+            // few bytes per tick would otherwise reset the stall timer
+            // forever and never trigger reconnection.
+            // Only touch the stall timer in kReady: in kHandshake the same
+            // field holds the handshake-start timestamp and must not be
+            // cleared by the header's send completing.
+            if (recv_audio_state_ == AudioConnState::kReady &&
+                nc->send_mbuf.len == 0)
+                recv_audio_state_since_ = {};
+            break;
+        }
+        case MG_EV_POLL: {
+            if (recv_audio_state_ == AudioConnState::kHandshake) {
+                // Handshake timeout: the audio module never acked the header.
+                if (clock::now() - recv_audio_state_since_ >
+                    std::chrono::milliseconds(kAudioLinkTimeoutMs)) {
+                    ump_warn("[webrtc-audio] audio module handshake timed out\n");
+                    nc->flags |= MG_F_CLOSE_IMMEDIATELY;
+                    // mg_close_conn() runs on a later poll; suppress repeat
+                    // warnings until MG_EV_CLOSE resets the timestamp.
+                    recv_audio_state_since_ = clock::time_point::max();
+                }
+                break;
+            }
+            if (recv_audio_state_ == AudioConnState::kReady) {
+                // Send-stall detection: measure how long send_mbuf stays
+                // NON-EMPTY.  A partial write is not progress; only a fully
+                // drained buffer clears the timer (also in MG_EV_SEND).
+                if (nc->send_mbuf.len > 0) {
+                    if (recv_audio_state_since_ == clock::time_point{})
+                        recv_audio_state_since_ = clock::now();
+                    else if (clock::now() - recv_audio_state_since_ >
+                             std::chrono::milliseconds(kAudioLinkTimeoutMs)) {
+                        ump_warn("[webrtc-audio] audio module send stalled > %dms, reconnecting\n",
+                                 kAudioLinkTimeoutMs);
+                        nc->flags |= MG_F_CLOSE_IMMEDIATELY;
+                        break;
+                    }
+                } else {
+                    recv_audio_state_since_ = {};
+                }
+                DrainAudioQueueToMongoose(nc);
+            }
+            break;
+        }
+        case MG_EV_CLOSE: {
+            recv_audio_state_ = AudioConnState::kDisconnected;
+            recv_audio_conn_ = nullptr;
+            recv_audio_state_since_ = {};
+            recv_audio_next_reconnect_ = clock::now() +
+                std::chrono::milliseconds(kReconnectBackoffMs);
+            // After a disconnect, drop stale frames so we don't dump a burst
+            // of old PCM when the link comes back.
+            DrainAudioQueueToLatest();
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    void VideoWebrtcPush::DrainAudioQueueToMongoose(struct mg_connection* nc) {
+        // Backpressure: if mongoose's send buffer already has too much unsent
+        // data, skip this tick.  This prevents unbounded memory growth when
+        // the audio module is slow to recv.  The send-stall timer in
+        // AudioModuleEvHandler will close the link if this persists.
+        if (nc->send_mbuf.len >= kSendMbufHighWater) return;
+
+        // Drain available frames up to the high-water mark of the send buffer.
+        // ringbuffer is SPSC lock-free; no mutex needed here.
+        char frame_buf[kPcmFrameBytes];
+        while (nc->send_mbuf.len < kSendMbufHighWater) {
+            if (ringbuffer_len(recv_audio_rb_) < kPcmFrameBytes) break;
+            // Check the return value: a short read means the frame was
+            // partially consumed (shouldn't happen for SPSC, but guard
+            // against sending uninitialized stack bytes as PCM noise).
+            if (ringbuffer_get(recv_audio_rb_, frame_buf, kPcmFrameBytes)
+                != kPcmFrameBytes)
+                break;
+            mg_send(nc, frame_buf, kPcmFrameBytes);
+        }
+    }
+
+    void VideoWebrtcPush::DrainAudioQueueToLatest() {
+        // Keep only the latest frame: discard everything except the last
+        // kPcmFrameBytes so we don't dump a burst of stale PCM on reconnect.
+        unsigned int len = ringbuffer_len(recv_audio_rb_);
+        if (len <= kPcmFrameBytes) return;
+        unsigned int to_discard = len - kPcmFrameBytes;
+        char discard[1024];
+        while (to_discard > 0) {
+            unsigned int chunk = to_discard < sizeof(discard)
+                                     ? to_discard
+                                     : (unsigned int)sizeof(discard);
+            unsigned int got = ringbuffer_get(recv_audio_rb_, discard, chunk);
+            if (got == 0) break;  // defensive: len said there was data
+            to_discard -= got;
         }
     }
 

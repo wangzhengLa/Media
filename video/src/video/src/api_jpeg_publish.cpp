@@ -70,7 +70,7 @@ namespace ecovacs
             std::lock_guard<std::mutex> guard(api_lock_);
             publishThread_ = std::thread([this]
                                          {
-                prctl(PR_SET_NAME, "JpegPublish", 0, 0, 0);
+                video_common::SetThreadName("JpegPublish");
                 while (PublishProcess())
                 {
                     IntelliUtilSleepMs(5);

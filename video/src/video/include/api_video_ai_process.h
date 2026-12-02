@@ -14,6 +14,13 @@
 #include "frame_publisher.h"
 #include "queue.h"
 #include "video_common_defines.h"
+#if defined(AM311X_PLATFORM) || defined(AW_PLATFORM)
+#include "api_shunzao_ai.h"
+#include "distance_detection/detection_processor.h"
+#include "dds/ai_result_publisher.h"
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+#endif
 
 #ifdef ENABLE_WEBSOCKETS
 #include <turbojpeg.h>
@@ -37,9 +44,9 @@ namespace ecovacs
                 VideoAI();
                 ~VideoAI() override;
 
-                static std::unique_ptr<VideoAI> Create();
+                static std::unique_ptr<VideoAI> Create(const std::string &models_json_path);
 
-                int32_t Init();
+                int32_t Init(const std::string &models_json_path);
                 int32_t UnInit();
                 int32_t StartAI();
                 int32_t StopAI();
@@ -74,11 +81,28 @@ namespace ecovacs
                 void publishToIceoryx(video_common::VideoFrameBuffer *frame);
 #endif
                 void processFrame(video_common::VideoFrameBuffer *frame);
+#if defined(AM311X_PLATFORM) || defined(AW_PLATFORM)
+                // 初始化测距处理器和去畸变映射表，失败不致命（降级为仅推理）
+                bool InitDistanceMeasurement(const std::string &models_json_path);
+#endif
 
                 struct FrameBuffer
                 {
                         video_common::VideoFrameBuffer *frame;
                 };
+
+#if defined(AM311X_PLATFORM) || defined(AW_PLATFORM)
+                //  AI 推理引擎（对 RGB24 帧做目标检测）
+                std::unique_ptr<ShunzaoAI> shunzao_ai_;
+                // 测距处理器：像素坐标 → 物理距离（am311x 与 mr536 共用）
+                std::unique_ptr<DetectionProcessor> distance_processor_;
+                // DDS 发布器：把每帧测距结果发到 AiResultTopic（失败不致命）
+                std::unique_ptr<video::AiResultPublisher> ai_pub_;
+                // 去畸变映射表（float32，来自 distance_config.json 的 mapx/mapy）
+                cv::Mat undistort_map_x_;
+                cv::Mat undistort_map_y_;
+                bool undistortion_enabled_ = false;
+#endif
 
                 video_common::FramerateController frame_rate_ctl_;
                 TIntelliBufHndl frame_buf_hndl_;

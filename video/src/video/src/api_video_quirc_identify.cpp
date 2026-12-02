@@ -192,7 +192,7 @@ namespace ecovacs
             quit_ = false;
             quirc_identify_thread_ = std::thread([this]
                                                  {
-      prctl(PR_SET_NAME, "VideoQuricIdentify", 0, 0, 0);
+      video_common::SetThreadName("quirc_ident");
       const uint32_t KSleepMs = 5;
       while (VideoQuircIdentifyProcess()) {
         IntelliUtilSleepMs(KSleepMs);

@@ -172,6 +172,7 @@ int32_t FakeAudioDeviceModule::StopPlayout() {
 }
 
 void FakeAudioDeviceModule::CaptureThread() {
+    ump_common::SetThreadName("adm_cap");
     // 10ms @ 8kHz mono 16-bit = 160 bytes
     static constexpr size_t kSamples = 80;
     int16_t silence[kSamples];
@@ -191,6 +192,7 @@ void FakeAudioDeviceModule::CaptureThread() {
 }
 
 void FakeAudioDeviceModule::PlayoutThread() {
+    ump_common::SetThreadName("adm_play");
     // Pull mixed audio from the AudioMixer every 10ms.  This drives the
     // receive pipeline: ChannelReceive::GetAudioFrame decodes incoming
     // RTP and delivers PCM to the raw audio sink (RemoteAudioSource),

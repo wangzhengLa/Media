@@ -1,208 +1,331 @@
 #include "sysdbg_boost.h"
 
-#include <iostream>
-#include <fstream>
-#include <signal.h>
-#include <unistd.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/mman.h>
-#include <ctime>
-#include <string>
+#include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <execinfo.h>
+#include <ctime>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#include <string>
+
 #include <boost/stacktrace.hpp>
-#include <boost/lexical_cast.hpp>
 
-// 配置：堆栈日志保存目录（可根据需求修改）
-const std::string CRASH_LOG_DIR = "/var/log/app_crash/";
+// ============================================================================
+// 崩溃信号捕获器（工业级最小化实现）
+//
+// 设计原则：信号处理函数内只使用 async-signal-safe 原语（或 glibc 上实践安全的等价物），
+// 绝不调用会分配堆内存 / 加锁的接口，以免在堆损坏时死锁。
+//
+//   - safe 原语：open/read/write/close/mkdir/time/_exit/
+//                sigaction/sigemptyset/sigfillset/sigaltstack/
+//                memcpy/strlen/strcpy/backtrace（boost 在 safe_dump_to 内部调用）
+//   - 禁用的危险接口：std::string / std::ifstream / fopen / fprintf /
+//                snprintf / strsignal（非 signal-safe，堆损坏时会死锁）
+//   - 例外（glibc 上实践安全，但非 POSIX 保证，详见各函数注释）：stat / localtime_r / strftime
+//
+//   栈回溯采用双层策略（都写在同一个 .crash 文件内）：
+//     ① Raw frames 段：safe_dump_to 写入栈缓冲区，再逐帧格式化为 0x... 文本。
+//        仅用 backtrace()，完全不分配堆，堆损坏也不死锁，是兜底保障。
+//     ② Stack trace 段：to_string() 输出可读符号（正常堆情况下设备上 cat 即可看）。
+//        若 to_string 因堆损坏崩溃，① 的原始帧已落盘，配合 maps 可离线 dump_decode 还原。
+//
+//   同时写 /proc/self/maps 供离线 addr2line 符号化。
+// ============================================================================
 
-// 获取当前进程名（修复长度限制，兼容长短名称）
-static std::string get_process_name()
-{
-    // 方案1：优先从 /proc/self/cmdline 获取完整命令行（无长度限制）
-    std::ifstream cmdline_file("/proc/self/cmdline");
-    std::string cmdline;
-    if (cmdline_file && std::getline(cmdline_file, cmdline, '\0')) // cmdline 以 \0 分隔参数
-    {
-        cmdline_file.close();
-        // 提取纯进程名（去掉路径，只保留最后一个 / 后的部分）
-        size_t last_slash = cmdline.find_last_of('/');
-        if (last_slash != std::string::npos)
-        {
-            return cmdline.substr(last_slash + 1);
-        }
-        return cmdline; // 无路径则直接返回
+namespace {
+
+const char* kCrashLogDir = "/var/log/app_crash/";
+
+// 重入保护（双保险）：handler 内 sigfillset 已屏蔽所有信号、SA_RESETHAND 会把信号重置为
+// SIG_DFL，正常不会重入；此标志仅作最后防线，若仍进入则直接 _exit 避免递归炸栈。
+volatile sig_atomic_t g_in_handler = 0;
+
+// 自建信号名表（替代 strsignal，后者非 signal-safe）
+const char* signal_name(int sig) {
+    switch (sig) {
+        case SIGSEGV: return "SIGSEGV";
+        case SIGFPE:  return "SIGFPE";
+        case SIGILL:  return "SIGILL";
+        case SIGBUS:  return "SIGBUS";
+        case SIGABRT: return "SIGABRT";
+        case SIGTRAP: return "SIGTRAP";
+        case SIGSYS:  return "SIGSYS";
+        default:      return "UNKNOWN";
     }
-
-    // 方案2：降级到 /proc/self/comm（兼容无 cmdline 的场景，接受 15 字符限制）
-    std::ifstream comm_file("/proc/self/comm");
-    std::string name;
-    if (comm_file && std::getline(comm_file, name))
-    {
-        comm_file.close();
-        // 去除换行符/回车符（若有）
-        name.erase(name.find_last_not_of("\n\r") + 1);
-        return name;
-    }
-
-    // 方案3：最终兜底
-    return "unknown_process";
 }
 
-// 生成带日期时间的文件名（格式：进程名_YYYYMMDD_HHMMSS.crash），增加降级逻辑
-static std::string generate_crash_filename()
-{
-    // 1. 获取进程名
-    std::string proc_name = get_process_name();
+// 无分配的十进制整数写入（返回写入末尾指针）
+char* write_uint(char* buf, size_t bufsz, unsigned long long val) {
+    if (bufsz == 0) return buf;  // 防御：避免下方 buf[0]='\0' 越界（实际调用均传大 buffer）
+    char tmp[32];
+    int n = 0;
+    if (val == 0) tmp[n++] = '0';
+    while (val > 0 && n < (int)sizeof(tmp)) {
+        tmp[n++] = (char)('0' + (int)(val % 10));
+        val /= 10;
+    }
+    int i = 0;
+    for (; i < n && i < (int)bufsz - 1; ++i) buf[i] = tmp[n - 1 - i];
+    buf[i] = '\0';
+    return buf + i;
+}
 
-    // 2. 获取当前时间并格式化（线程安全）
+// 无分配的十六进制写入（0x...）
+char* write_hex(char* buf, size_t bufsz, unsigned long long val) {
+    if (bufsz < 3) { if (bufsz) buf[0] = '\0'; return buf; }  // 防御：至少需 "0x\0" 三字节
+    buf[0] = '0';
+    buf[1] = 'x';
+    char* p = buf + 2;
+    char* end = buf + bufsz - 1;
+    if (val == 0) {
+        *p++ = '0';
+    } else {
+        char tmp[32];
+        int n = 0;
+        while (val > 0 && n < (int)sizeof(tmp)) {
+            int d = (int)(val & 0xF);
+            tmp[n++] = (char)((d < 10) ? ('0' + d) : ('a' + d - 10));
+            val >>= 4;
+        }
+        for (int i = n - 1; i >= 0 && p < end; --i) *p++ = tmp[i];
+    }
+    *p = '\0';
+    return p;
+}
+
+// 读进程名（signal-safe：open/read）。优先 /proc/self/cmdline，降级 /proc/self/comm。
+ssize_t read_proc_name(char* buf, size_t bufsz) {
+    // 方案1: /proc/self/cmdline
+    int fd = open("/proc/self/cmdline", O_RDONLY);
+    if (fd >= 0) {
+        ssize_t n = read(fd, buf, bufsz - 1);
+        close(fd);
+        if (n > 0) {
+            for (ssize_t i = 0; i < n; ++i) {
+                if (buf[i] == '\0') { n = i; break; }
+            }
+            buf[n] = '\0';
+            // 提取 basename
+            const char* base = buf;
+            for (ssize_t i = n - 1; i >= 0; --i) {
+                if (buf[i] == '/') { base = buf + i + 1; break; }
+            }
+            if (base != buf) memmove(buf, base, (size_t)(n - (base - buf)) + 1);
+            return (ssize_t)strlen(buf);
+        }
+    }
+    // 方案2: /proc/self/comm 兜底
+    fd = open("/proc/self/comm", O_RDONLY);
+    if (fd < 0) { buf[0] = '\0'; return 0; }
+    ssize_t n = read(fd, buf, bufsz - 1);
+    close(fd);
+    if (n <= 0) { buf[0] = '\0'; return 0; }
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) --n;
+    buf[n] = '\0';
+    return n;
+}
+
+// 注：stat() 不在 POSIX async-signal-safe 列表，但 glibc 上是纯 syscall 包装、不分配堆，
+// 实践中安全。属"可读性 vs 严格信号安全"的已知权衡（依赖 glibc 实现，非 POSIX 保证）。
+int dir_writable(const char* dir) {
+    struct stat st;
+    if (stat(dir, &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) return 0;
+    return (st.st_mode & S_IWUSR) ? 1 : 0;
+}
+
+// 生成崩溃日志路径：优先 /var/log/app_crash，不可写降级 /tmp
+// ext 为扩展名，目前仅 ".crash"
+void make_crash_path(char* buf, size_t bufsz, const char* ext) {
+    const char* dir = dir_writable(kCrashLogDir) ? kCrashLogDir : "/tmp/";
+
+    char name[128] = {0};
+    read_proc_name(name, sizeof(name));
+    if (name[0] == '\0') strcpy(name, "unknown");
+
+    pid_t pid = getpid();  // signal-safe
+    char pid_buf[16] = {0};
+    write_uint(pid_buf, sizeof(pid_buf), (unsigned long long)pid);
+
+    // 注：localtime_r/strftime 非 POSIX async-signal-safe（glibc 首次 tzset 除外，不分配堆），
+    // 实践中安全，属已知权衡（依赖 glibc 实现，非 POSIX 保证）。
     time_t now = time(nullptr);
     struct tm tm_now;
     localtime_r(&now, &tm_now);
-
     char time_buf[32] = {0};
     strftime(time_buf, sizeof(time_buf), "%Y%m%d_%H%M%S", &tm_now);
 
-    // 3. 拼接文件名，增加降级到/tmp的逻辑
-    std::string log_file = CRASH_LOG_DIR + proc_name + "_" + time_buf + ".crash";
-
-    // 检查配置目录是否可写，不可写则用/tmp
-    struct stat st;
-    if (stat(CRASH_LOG_DIR.c_str(), &st) != 0 || !(st.st_mode & S_IWUSR))
-    {
-        log_file = "/tmp/" + proc_name + "_" + time_buf + ".crash";
+    size_t pos = 0;
+    const char* parts[] = {dir, name, "_", pid_buf, "_", time_buf, ext};
+    for (int i = 0; i < 7 && pos < bufsz - 1; ++i) {
+        size_t plen = strlen(parts[i]);
+        if (pos + plen >= bufsz) break;
+        memcpy(buf + pos, parts[i], plen);
+        pos += plen;
     }
-
-    return log_file;
+    buf[pos] = '\0';
 }
 
-// 创建目录（支持递归创建多级目录）
-static void create_dir_if_not_exists(const std::string &dir)
-{
-    std::string temp_dir;
-    for (size_t i = 0; i < dir.size(); ++i)
-    {
-        temp_dir += dir[i];
-        // 遇到目录分隔符且不是最后一个字符时，创建当前层级
-        if (dir[i] == '/' && i != dir.size() - 1)
-        {
-            struct stat st;
-            if (stat(temp_dir.c_str(), &st) != 0)
-            {
-                mkdir(temp_dir.c_str(), 0755);
-            }
+// 把 /proc/self/maps 写入 fd（供离线符号化）
+void dump_maps(int fd) {
+    int mfd = open("/proc/self/maps", O_RDONLY);
+    if (mfd < 0) return;
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(mfd, buf, sizeof(buf))) > 0) {
+        ssize_t w = 0;
+        while (w < n) {
+            ssize_t k = write(fd, buf + w, (size_t)(n - w));
+            if (k <= 0) break;
+            w += k;
         }
     }
-    // 确保最终目录存在（兜底）
-    struct stat st;
-    if (stat(dir.c_str(), &st) != 0)
-    {
-        mkdir(dir.c_str(), 0755);
-    }
+    close(mfd);
 }
 
-// 写入崩溃堆栈到文件（优化为C标准IO，信号处理更安全）
-static void write_crash_log(int sig)
-{
-    // 1. 确保日志目录存在
-    create_dir_if_not_exists(CRASH_LOG_DIR);
+// 写入崩溃日志：.crash 内含 maps + Raw frames（signal-safe 文本兜底）+ 可读栈。
+void write_crash_log(int sig, siginfo_t* info) {
+    char path[256];
+    make_crash_path(path, sizeof(path), ".crash");
 
-    // 2. 生成日志文件名
-    std::string log_file = generate_crash_filename();
-
-    // 3. 用C标准IO打开文件（信号处理函数中更安全）
-    FILE *fp = fopen(log_file.c_str(), "w");
-    if (fp != nullptr)
-    {
-        // 写入崩溃基本信息
-        fprintf(fp, "===== CRASH REPORT =====\n");
-        fprintf(fp, "Signal: %d (%s)\n", sig, strsignal(sig) ? strsignal(sig) : "unknown signal");
-
-        // 写入崩溃时间（线程安全）
-        time_t now = time(nullptr);
-        char time_str[64] = {0};
-        ctime_r(&now, time_str);
-        fprintf(fp, "Crash time: %s", time_str);
-
-        // 直接用 boost::stacktrace 获取当前调用栈（比混合 backtrace+frame 更可靠）
-        boost::stacktrace::stacktrace st = boost::stacktrace::stacktrace();
-        fprintf(fp, "Stack trace:\n%s\n", boost::stacktrace::to_string(st).c_str());
-
-        fclose(fp);
-        // 输出到stderr（方便终端调试）
-        fprintf(stderr, "[CRASH] Log saved to: %s\n", log_file.c_str());
-    }
-    else
-    {
-        fprintf(stderr, "[CRASH] Failed to open log file: %s\n", log_file.c_str());
-    }
-}
-
-// 崩溃信号处理函数：先写日志，再重置信号并重发
-static void signal_handler(int sig)
-{
-    
-    // 步骤1：保存堆栈日志到文件（核心需求）
-    write_crash_log(sig);
-
-    // 步骤2：重置信号处理为系统默认（关键：恢复默认行为）
-    struct sigaction sa;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    sa.sa_handler = SIG_DFL;
-    if (sigaction(sig, &sa, NULL) == -1)
-    {
-        fprintf(stderr, "[CRASH] Failed to reset signal %d handler\n", sig);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        const char* msg = "[CRASH] failed to open log file\n";
+        write(STDERR_FILENO, msg, strlen(msg));
+        return;
     }
 
-    // 步骤3：重新发送该信号，触发系统默认行为（如生成core dump）
-    kill(getpid(), sig);
-}
+    char line[512];
+    char* p;
 
-// 注册崩溃信号（捕获常见崩溃类型，增加注册失败日志）
-void register_crash_handler()
-{
-    // ===== 关键修复 1：设置备用信号栈 =====
-    // 栈溢出时当前栈已不可用，信号处理器必须在独立栈上运行
-    stack_t alt_stack;
-    alt_stack.ss_sp = malloc(SIGSTKSZ);   // SIGSTKSZ 通常 8192 字节，足够写日志
-    alt_stack.ss_size = SIGSTKSZ;
-    alt_stack.ss_flags = 0;
-    if (alt_stack.ss_sp == nullptr)
-    {
-        fprintf(stderr, "[WARNING] Failed to allocate alternate signal stack\n");
-    }
-    else if (sigaltstack(&alt_stack, nullptr) == -1)
-    {
-        fprintf(stderr, "[WARNING] Failed to set alternate signal stack: %s\n", strerror(errno));
-        free(alt_stack.ss_sp);
-    }
+    // ---- 头部 ----
+    write(fd, "===== CRASH REPORT =====\n", 25);
 
-    // ===== 关键修复 2：SA_ONSTACK 标志 =====
-    struct sigaction sa;
-    sigemptyset(&sa.sa_mask);
-    // 关键标志：
-    // - SA_RESETHAND：信号处理后重置为默认（双重保障）
-    // - SA_NODEFER：处理信号时不屏蔽该信号（重发时能触发）
-    // - SA_ONSTACK：使用备用栈（避免栈溢出时无法处理）
-    sa.sa_flags = SA_RESETHAND | SA_NODEFER | SA_ONSTACK;
-    sa.sa_handler = signal_handler;
+    // Signal
+    p = line;
+    memcpy(p, "Signal: ", 8); p += 8;
+    const char* sname = signal_name(sig);
+    size_t sl = strlen(sname);
+    memcpy(p, sname, sl); p += sl;
+    *p++ = ' '; *p++ = '(';
+    p = write_uint(p, (size_t)(line + sizeof(line) - p), (unsigned long long)sig);
+    *p++ = ')'; *p++ = '\n';
+    write(fd, line, (size_t)(p - line));
 
-    // 封装信号注册逻辑，增加失败日志
-    auto register_sig = [&](int sig)
+    // 故障地址（仅 SIGSEGV/SIGBUS/SIGFPE/SIGILL 有意义，其余为 0）
+    p = line;
+    memcpy(p, "Fault address: ", 15); p += 15;
+    unsigned long long addr = info ? (unsigned long long)info->si_addr : 0;
+    p = write_hex(p, (size_t)(line + sizeof(line) - p), addr);
+    *p++ = '\n';
+    write(fd, line, (size_t)(p - line));
+
+    // 进程名
+    char name[128] = {0};
+    read_proc_name(name, sizeof(name));
+    p = line;
+    memcpy(p, "Process: ", 9); p += 9;
+    size_t nl = strlen(name);
+    memcpy(p, name, nl); p += nl;
+    *p++ = '\n';
+    write(fd, line, (size_t)(p - line));
+
+    // 时间（localtime_r/strftime 非 POSIX signal-safe，依赖 glibc，见上方说明）
+    time_t now = time(nullptr);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    char time_buf[64] = {0};
+    strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S\n", &tm_now);
+    write(fd, time_buf, strlen(time_buf));
+
+    // ---- 内存映射（离线符号化用，配合下方 Raw frames 解码）----
+    write(fd, "===== /proc/self/maps =====\n", 28);
+    dump_maps(fd);
+
+    // ---- 原始帧地址（signal-safe 文本，供 dump_decode 离线解码）----
+    // 用 safe_dump_to 写入栈上缓冲区（纯 backtrace，不分配堆），再逐帧格式化为 0x... 文本。
+    // 即使下面的 to_string 因堆损坏崩溃，本节已落盘，配合上方 maps 即可离线还原完整栈。
+    write(fd, "\n===== Raw frames =====\n", 24);
     {
-        if (sigaction(sig, &sa, NULL) == -1)
-        {
-            fprintf(stderr, "[WARNING] Failed to register handler for signal %d\n", sig);
+        const void* frames[129];  // 128 帧 + 1 个终止 0
+        std::size_t total = boost::stacktrace::safe_dump_to(frames, sizeof(frames));
+        char hexbuf[32];
+        for (std::size_t i = 0; i < total && frames[i] != nullptr; ++i) {
+            char* end = write_hex(hexbuf, sizeof(hexbuf),
+                                  (unsigned long long)(uintptr_t)frames[i]);
+            write(fd, hexbuf, (size_t)(end - hexbuf));
+            write(fd, "\n", 1);
         }
-    };
+    }
 
-    // 注册需要捕获的崩溃信号
-    register_sig(SIGSEGV); // 段错误（访问空指针、越界）
-    register_sig(SIGFPE);  // 浮点错误（除以0）
-    register_sig(SIGILL);  // 非法指令
-    register_sig(SIGBUS);  // 总线错误
-    register_sig(SIGABRT); // abort()触发
+    // ---- 调用栈 ----
+    // 可读符号（to_string 非 signal-safe，堆损坏时可能失败；原始帧已由上方 Raw frames 兜底）。
+    write(fd, "\nStack trace:\n", 14);
+    boost::stacktrace::stacktrace st(0, 64);  // 捕获最近 64 帧
+    std::string stack_str = boost::stacktrace::to_string(st);
+    write(fd, stack_str.c_str(), stack_str.size());
+
+    close(fd);
+
+    // stderr 提示
+    const char* ok = "[CRASH] log saved to: ";
+    write(STDERR_FILENO, ok, strlen(ok));
+    write(STDERR_FILENO, path, strlen(path));
+    write(STDERR_FILENO, "\n", 1);
+}
+
+// 信号处理函数（sa_sigaction 形式，拿 siginfo_t 取 si_addr；ucontext 暂未解析寄存器上下文）
+void signal_handler(int sig, siginfo_t* info, void* /*ucontext*/) {
+    // 重入保护（双保险，详见 g_in_handler 定义处）
+    if (g_in_handler) {
+        _exit(128 + sig);
+    }
+    g_in_handler = 1;
+
+    write_crash_log(sig, info);
+
+    // 日志已写完，直接退出（不需要 core dump）
+    _exit(128 + sig);
+}
+
+// 为主线程设备用信号栈。sigaltstack 是每线程属性，仅在 register_crash_handler
+// 调用线程上设置。备用栈需足够大（256KB），handler 跑在上面还会调 to_string
+// （经 libbacktrace 递归展开），默认 SIGSTKSZ(8KB) 容易被撑爆。
+#ifndef CRASH_ALT_STACK_SIZE
+#define CRASH_ALT_STACK_SIZE (256 * 1024)
+#endif
+void setup_thread_altstack() {
+    stack_t alt;
+    alt.ss_sp = malloc(CRASH_ALT_STACK_SIZE);
+    alt.ss_size = CRASH_ALT_STACK_SIZE;
+    alt.ss_flags = 0;
+    if (alt.ss_sp == nullptr) return;
+    if (sigaltstack(&alt, nullptr) == -1) {
+        free(alt.ss_sp);
+    }
+}
+
+}  // namespace
+
+extern "C" void register_crash_handler() {
+    // 1. 注册时预建日志目录（handler 内不建目录，减少 signal-unsafe 操作）
+    mkdir(kCrashLogDir, 0755);
+
+    // 2. 为主线程设备用信号栈
+    setup_thread_altstack();
+
+    // 3. 注册崩溃信号
+    struct sigaction sa;
+    sigfillset(&sa.sa_mask);  // handler 执行期间屏蔽所有信号，防嵌套
+    sa.sa_flags = SA_RESETHAND | SA_SIGINFO | SA_ONSTACK;  // 注意：不使用 SA_NODEFER
+    sa.sa_sigaction = signal_handler;
+
+    const int sigs[] = {SIGSEGV, SIGFPE, SIGILL, SIGBUS, SIGABRT, SIGTRAP, SIGSYS};
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); ++i) {
+        sigaction(sigs[i], &sa, nullptr);
+    }
 }

@@ -380,6 +380,7 @@ void AlsaRecorder::CloseDevice() {
 
 // ========== 录音线程（Overrun恢复优化 + 超时退出检查） ==========
 void AlsaRecorder::RecThreadFunc() {
+    ump_common::SetThreadName("alsa_rec");
     LOG_INFO("Recording thread started.");
 
     while (state_ == RecorderState::Recording) {
@@ -453,6 +454,7 @@ void AlsaRecorder::RecThreadFunc() {
 
 // ========== 写回调线程（回调并发安全） ==========
 void AlsaRecorder::WriterThreadFunc() {
+    ump_common::SetThreadName("alsa_write");
     LOG_INFO("Writer thread started.");
     FrameSlot slot;
 

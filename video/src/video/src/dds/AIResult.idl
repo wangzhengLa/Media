@@ -1,0 +1,31 @@
+// AI 测距结果 DDS 消息定义
+// 由 video 模块发布，下游订阅者接收。
+
+// 单个检测目标的完整测距结果（对应 DetectionResult）
+struct AiObservation {
+    long long timestamp;          // 帧时间戳（微秒）
+    long label;                   // 目标类别
+    double score;                 // 置信度
+    double xmin;                  // 像素框左上 x
+    double ymin;                  // 像素框左上 y
+    double xmax;                  // 像素框右下 x
+    double ymax;                  // 像素框右下 y
+    double flag;                  // 测距请求标志（1.0=有效）
+    double physical_distance;     // 物理距离（cm），左右下角均值
+    double left_distance;         // 左下角距离（cm）
+    double right_distance;        // 右下角距离（cm）
+    double length;                // 目标长度（cm）
+    double bl_x;                  // 左下角相机坐标 x（cm）
+    double bl_y;                  // 左下角相机坐标 y（cm）
+    double bl_z;                  // 左下角相机坐标 z（cm）
+    double br_x;                  // 右下角相机坐标 x（cm）
+    double br_y;                  // 右下角相机坐标 y（cm）
+    double br_z;                  // 右下角相机坐标 z（cm）
+};
+
+// 一帧 AI 结果，包含该帧检出的所有目标
+struct AIResult {
+    long long timestamp;          // 帧时间戳（微秒）
+    long count;                   // 本帧目标数量
+    sequence<AiObservation> observations;
+};

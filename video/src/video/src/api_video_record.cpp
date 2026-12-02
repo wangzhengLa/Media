@@ -212,6 +212,7 @@ namespace ecovacs
 
     void VideoRecord::WriteThread()
     {
+        video_common::SetThreadName("vrec_write");
         const uint32_t kSleepMs = 5;
         while (true)
         {

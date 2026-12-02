@@ -675,7 +675,7 @@ namespace ecovacs
             capture_started_.store(true, std::memory_order_release);
 
             capture_thread_ = std::thread([this] {
-                ::prctl(PR_SET_NAME, "am311x_capture");
+                ump_common::SetThreadName("am311x_capture");
 
                 int policy;
                 struct sched_param param;
