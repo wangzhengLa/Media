@@ -1,0 +1,45 @@
+#!/bin/bash
+#
+# mybuild .prepareDepProj —— 准备/清理依赖包
+# 由 smboot/Makefile 调用，环境变量：PLATFORM_DIR, SUB_PROJS
+#
+#   无参数 : 对每个包执行 configure + build + install + PKG，并记录到 packages_record.txt
+#   clean  : 对每个包执行 disFetchPkg（清理 install 与制品包）
+#
+set -e
+
+PKG_RECORD_DIR="${PLATFORM_DIR}/../smboot"
+PKG_RECORD_FILE="${PKG_RECORD_DIR}/packages_record.txt"
+mkdir -p "$PKG_RECORD_DIR"
+
+if [ "$1" = "clean" ]; then
+    echo "[prepareDep] cleaning packages..."
+    for i in $SUB_PROJS; do
+        proj_dir="${PLATFORM_DIR}/../$i"
+        if [ -d "$proj_dir" ]; then
+            echo "  -> clean $i"
+            (cd "$proj_dir" && make disFetchPkg) || true
+        fi
+    done
+    exit 0
+fi
+
+cat > "$PKG_RECORD_FILE" << EOF
+# mybuild packages record
+# Generated: $(date '+%Y-%m-%d %H:%M:%S')
+# BOARD/PROJECT: ${BOARD:-?} / ${PROJECT_TYPE:-?}
+EOF
+
+for i in $SUB_PROJS; do
+    proj_dir="${PLATFORM_DIR}/../$i"
+    if [ ! -d "$proj_dir" ]; then
+        echo "WARN: package dir missing, skip: $proj_dir"
+        printf "%-40s | %s\n" "$i" "missing" >> "$PKG_RECORD_FILE"
+        continue
+    fi
+    echo "==> [prepareDep] build+pkg: $i"
+    (cd "$proj_dir" && make configure build install PKG)
+    printf "%-40s | %s\n" "$i" "local_build" >> "$PKG_RECORD_FILE"
+done
+
+echo "[prepareDep] record written to $PKG_RECORD_FILE"

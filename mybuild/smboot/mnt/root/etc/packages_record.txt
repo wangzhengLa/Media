@@ -1,0 +1,5 @@
+# mybuild packages record
+# Generated: 2026-12-02 10:28:46
+# BOARD/PROJECT: mr536_sz2537 / sz2537
+base-rootfs                              | local_build
+hello                                    | local_build

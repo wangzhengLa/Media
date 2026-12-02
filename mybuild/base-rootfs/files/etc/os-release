@@ -1,0 +1,4 @@
+NAME="mybuild"
+VERSION="skeleton"
+ID=mybuild
+PRETTY_NAME="mybuild skeleton (mr536 aarch64)"

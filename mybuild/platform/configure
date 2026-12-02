@@ -1,0 +1,31 @@
+#!/bin/bash
+#
+# mybuild configure —— 生成 platform/config.mk
+# 用法: cd platform && ./configure BOARD=mr536_sz2537 PROJECT_TYPE=sz2537
+#
+PLATFORM_DIR=$(pwd)
+echo 'SHELL := /bin/bash' > config.mk
+echo >> config.mk
+echo 'ifneq ($(PLATFORM_CONFIG_INCLUDED), yes)' >> config.mk
+echo 'PLATFORM_CONFIG_INCLUDED=yes' >> config.mk
+echo >> config.mk
+echo "PLATFORM_DIR=${PLATFORM_DIR}" >> config.mk
+echo "TOP_DIR=$(dirname ${PLATFORM_DIR})" >> config.mk
+echo >> config.mk
+
+# 透传命令行参数 (BOARD=xxx PROJECT_TYPE=xxx ...)
+until [ -z "$1" ]; do
+  echo "$1" >> config.mk
+  shift
+done
+
+# 默认值（命令行未指定时生效）
+grep -q '^BOARD=' config.mk    || echo 'BOARD=mr536_sz2537'     >> config.mk
+grep -q '^PROJECT_TYPE=' config.mk || echo 'PROJECT_TYPE=sz2537' >> config.mk
+
+echo "include ${PLATFORM_DIR}/defconfig.mk" >> config.mk
+
+echo >> config.mk
+echo 'endif' >> config.mk
+
+echo "[configure] generated ${PLATFORM_DIR}/config.mk for BOARD=$(grep '^BOARD=' config.mk | cut -d= -f2)"
