@@ -65,16 +65,20 @@ rootfs.img: prepareRoot
 	echo "[rootfs] generated $(ROOTFS_IMAGE)"; \
 	ls -lh $(ROOTFS_IMAGE)
 
-# 4. 出厂固件：拷贝镜像到 output/firmware 并生成校验文件
+# 4. 出厂固件：先落 staging(mnt/mkupdate)，再归档到 output/firmware（对齐 ubuild 两段式）
 factory.bin: rootfs.img
-	mkdir -p $(FIRMWARE_DIR)
-	cp -a $(ROOTFS_IMAGE) $(FIRMWARE_DIR)/$(IMAGE_NAME)
-	cd $(FIRMWARE_DIR) && sha256sum $(IMAGE_NAME) > SHA256SUMS
+	mkdir -p $(MNT_MKUPDATE) $(FIRMWARE_DIR)
+	@echo "[factory 1/2] staging image -> $(MNT_MKUPDATE)/$(IMAGE_NAME)"
+	cp -a $(ROOTFS_IMAGE) $(MNT_MKUPDATE)/$(IMAGE_NAME)
+	cd $(MNT_MKUPDATE) && sha256sum $(IMAGE_NAME) > SHA256SUMS
+	@echo "[factory 2/2] archive -> $(FIRMWARE_DIR)/"
+	cp -a $(MNT_MKUPDATE)/$(IMAGE_NAME) $(MNT_MKUPDATE)/SHA256SUMS $(FIRMWARE_DIR)/
 	@echo "============================================================"
 	@echo " mybuild skeleton firmware READY"
-	@echo "   image : $(FIRMWARE_DIR)/$(IMAGE_NAME)"
-	@echo "   verify: $(FIRMWARE_DIR)/SHA256SUMS"
-	@echo "   record: $(PKG_RECORD_FILE)"
+	@echo "   staging: $(MNT_MKUPDATE)/$(IMAGE_NAME)"
+	@echo "   archive: $(FIRMWARE_DIR)/$(IMAGE_NAME)"
+	@echo "   verify : $(FIRMWARE_DIR)/SHA256SUMS"
+	@echo "   record : $(PKG_RECORD_FILE)"
 	@echo "============================================================"
 
 clean:

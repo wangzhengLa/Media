@@ -26,6 +26,8 @@ mybuild/
 ├── hello/                     # 示例包 B：编译型（交叉编译 aarch64 程序）
 └── README.md
 ```
+.prepareDepProj
+用来自动批量处理一堆子组件：区分哪些要源码编译打包、哪些直接从 JFrog 拉现成预编译包、哪些直接跳过不处理，并且把每个组件的处理结果统一记录到一个清单文件里。
 
 每个包目录必须实现标准 make 目标（对齐 ubuild 约定）：
 `configure / build / install / PKG / crossInstall / fetchPkg / disFetchPkg / clean`。

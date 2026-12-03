@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
 #include <signal.h>
 #include <unistd.h>
 #include <sys/types.h>
@@ -96,25 +97,45 @@ int main(int argc, char* argv[]) {
 
     // 创建日志目录已在 Logger::init 中处理
 
-    // 第一次 fork：父进程监控，子进程干活
-    pid_t child_pid = fork();
-    if (child_pid < 0) {
-        Logger::log(LogLevel::ERROR, "fork failed");
-        return 1;
-    }
-
-    if (child_pid == 0) {
-        // 子进程
-        return child_main(cfg);
-    }
-
-    // 父进程：设置进程名便于 ps 区分
+    // 父进程：设置进程名便于 ps 区分。在 fork 前设置，仅父进程生效；
+    // 子进程进入 child_main 后会 prctl 改成 track-child。
     prctl(PR_SET_NAME, "track-parent", 0, 0, 0);
+
+    // child_pid < 0 表示尚无存活子进程，由下方循环统一拉起（含首次 fork）。
+    // 首次 fork 失败也会 sleep 退避后重试，不直接退出——避免启动阶段进程数
+    // 耗尽时 track 直接退出、S99track 不再拉起。
+    pid_t child_pid = -1;
     while (!g_stop) {
-        int status;
+        // 无存活子进程：先拉起。fork 失败时在此 sleep 退避，避免回到
+        // waitpid(-1) 立即 ECHILD 且无 sleep 导致空转跑满 CPU。
+        if (child_pid < 0) {
+            child_pid = fork();
+            if (child_pid < 0) {
+                Logger::log(LogLevel::ERROR, "fork failed, retry in 1s");
+                sleep(1);
+                continue;
+            }
+            if (child_pid == 0) {
+                return child_main(cfg);
+            }
+            // 拉起成功，继续等待它退出
+        }
+
+        int status = 0;
         pid_t ret = waitpid(child_pid, &status, 0);
         if (ret < 0) {
             if (g_stop) break;
+            int e = errno;
+            if (e == EINTR) {
+                continue;            // 信号打断：保持 child_pid，下一轮继续等
+            }
+            if (e == ECHILD) {
+                child_pid = -1;       // 已无子进程可等，下一轮重新拉起
+                continue;
+            }
+            // 其它错误：记录并退避，避免未知错误导致空转
+            Logger::log(LogLevel::ERROR, "waitpid(%d) failed, errno=%d", (int)child_pid, e);
+            sleep(1);
             continue;
         }
 
@@ -125,16 +146,8 @@ int main(int argc, char* argv[]) {
             Logger::log(LogLevel::ERROR, "child killed by signal %d, respawning", WTERMSIG(status));
         }
 
-        // 重新 fork 子进程
-        child_pid = fork();
-        if (child_pid < 0) {
-            Logger::log(LogLevel::ERROR, "fork failed, retry in 1s");
-            sleep(1);
-            continue;
-        }
-        if (child_pid == 0) {
-            return child_main(cfg);
-        }
+        // 标记需要重新拉起
+        child_pid = -1;
     }
 
     Logger::log(LogLevel::INFO, "track parent stopping");

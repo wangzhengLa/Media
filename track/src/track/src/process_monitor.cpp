@@ -14,21 +14,22 @@
 #include <signal.h>
 #include <time.h>
 
-// 读取 /proc/<pid>/comm，返回进程名（最多 15 字符）
-static std::string read_comm(int pid) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/comm", pid);
-    FILE* f = fopen(path, "r");
-    if (!f) return "";
-    char buf[32];
-    if (!fgets(buf, sizeof(buf), f)) { fclose(f); return ""; }
-    fclose(f);
-    // 去掉换行
-    size_t len = strlen(buf);
-    while (len > 0 && (buf[len-1] == '\n' || buf[len-1] == '\r')) {
-        buf[--len] = '\0';
+// 判断 state 是否为不可恢复的死亡态：Z(僵尸)/X(已退出)。
+// D(不可中断睡眠)/T(停止)/t(追踪停止) 等仍视为存活。
+static bool is_dead_state(char state) {
+    return state == 'Z' || state == 'X';
+}
+
+// 一次 /proc/<pid>/stat 读取同时拿到 comm 和 state，避免"先读 comm、再读 stat"
+// 两次 open 之间进程退出/PID 复用的竞态。读不到 stat 视为进程已消失。
+static bool read_comm_state(int pid, std::string& comm, char& state) {
+    char name[64] = {0};
+    uint64_t u = 0, s = 0;
+    if (!read_pid_stat(pid, name, sizeof(name), u, s, nullptr, nullptr, &state)) {
+        return false;
     }
-    return std::string(buf);
+    comm = name;
+    return true;
 }
 
 int read_pidfile(const std::string& path) {
@@ -51,8 +52,10 @@ int find_pid_by_comm(const std::string& comm) {
         if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
         int pid = atoi(ent->d_name);
         if (pid <= 0) continue;
-        std::string c = read_comm(pid);
-        if (c == comm) {
+        std::string actual_comm;
+        char state = 0;
+        if (!read_comm_state(pid, actual_comm, state)) continue;
+        if (actual_comm == comm && !is_dead_state(state)) {
             found = pid;
             break;
         }
@@ -68,11 +71,13 @@ ProcessState check_process(const ProcessConfig& proc, int& out_pid) {
     if (!proc.pidfile.empty()) {
         int pid = read_pidfile(proc.pidfile);
         if (pid > 0) {
-            // 先用 kill(pid, 0) 快速判断进程是否存在
+            // 先用 kill(pid, 0) 快速判断进程是否存在；再一次读 stat 同时校验
+            // comm（防 PID 复用）与 state（排除僵尸）。
             if (kill(pid, 0) == 0) {
-                // 进程存在，再校验进程名是否匹配（防止 PID 复用）
-                std::string c = read_comm(pid);
-                if (c == proc.comm) {
+                std::string actual_comm;
+                char state = 0;
+                if (read_comm_state(pid, actual_comm, state) &&
+                    actual_comm == proc.comm && !is_dead_state(state)) {
                     out_pid = pid;
                     return ProcessState::ALIVE;
                 }

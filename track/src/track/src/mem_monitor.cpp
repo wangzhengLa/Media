@@ -33,7 +33,8 @@ bool read_meminfo(long& total_kb, long& avail_kb) {
         else if (strcmp(key, "MemAvailable") == 0) avail_kb = val;
     }
     fclose(f);
-    return total_kb > 0 && avail_kb > 0;
+    // 只校验 total_kb：确认 /proc/meminfo 成功读到并解析了 MemTotal。
+    return total_kb > 0;
 }
 
 // ---------- 状态（模块私有，收拢所有 file-scope 变量）----------
