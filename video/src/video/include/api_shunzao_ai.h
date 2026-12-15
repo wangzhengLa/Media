@@ -38,6 +38,9 @@ namespace ecovacs
         // 所有模型 times 之和 = 期望的总推理帧率
         int GetTotalFps() const { return total_fps_; }
 
+        // 最近一次 Run() 实际执行的模型 id（用于 DDS 发布 aiModeType，对齐 perip_ai_node）
+        int LastModelId() const { return last_model_id_; }
+
     private:
         // 用最大赤字算法把模型按 times 权重交错展开成排班表
         void BuildSchedule(const std::vector<std::pair<int, int>> &id_times);
@@ -46,6 +49,7 @@ namespace ecovacs
         std::vector<int> schedule_;   // 排班表：model_id 的交错序列
         int cycle_index_ = 0;         // 排班表轮询指针
         int total_fps_ = 0;           // 所有模型 times 之和
+        int last_model_id_ = 0;       // 最近一次 Run() 执行的模型 id
     };
 
 } // namespace ecovacs

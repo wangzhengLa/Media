@@ -17,7 +17,12 @@
 #if defined(AM311X_PLATFORM) || defined(AW_PLATFORM)
 #include "api_shunzao_ai.h"
 #include "distance_detection/detection_processor.h"
-#include "dds/ai_result_publisher.h"
+// Fast-DDS：AI 推理+测距结果发布（对齐 perip_ai_node 的 /AiObsParamMsg_topic 与 /PictureInfoMsg_topic）
+#include "fastrtps/fastrtps.hpp"
+#include "perip_mcu/OdomMsg/OdomMsgPubSubTypes.h"
+#include "perip_ai/PictureInfo/PictureInfoPubSubTypes.h"
+#include "perip_ai/AiObsParamMsg/AiObsParamMsgPubSubTypes.h"
+#include <deque>
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 #endif
@@ -84,6 +89,14 @@ namespace ecovacs
 #if defined(AM311X_PLATFORM) || defined(AW_PLATFORM)
                 // 初始化测距处理器和去畸变映射表，失败不致命（降级为仅推理）
                 bool InitDistanceMeasurement(const std::string &models_json_path);
+                // Fast-DDS 收发（移植 perip_ai_node 的 ImageTransfer 模式）：失败不致命，降级为不发布
+                bool initDDS();
+                void deinitDDS();
+                void odomMsgCallback(const dds::OdomMsg &msg);
+                bool matchNearestOdom(uint64_t frame_ts_ms, dds::OdomMsg &out);
+                void publishPictureInfo(int w, int h, uint64_t frame_ts_ms);
+                void publishAiObs(const std::vector<DetectionResult> &results,
+                                  uint64_t frame_ts_ms, int model_id);
 #endif
 
                 struct FrameBuffer
@@ -96,12 +109,14 @@ namespace ecovacs
                 std::unique_ptr<ShunzaoAI> shunzao_ai_;
                 // 测距处理器：像素坐标 → 物理距离（am311x 与 mr536 共用）
                 std::unique_ptr<DetectionProcessor> distance_processor_;
-                // DDS 发布器：把每帧测距结果发到 AiResultTopic（失败不致命）
-                std::unique_ptr<video::AiResultPublisher> ai_pub_;
-                // 去畸变映射表（float32，来自 distance_config.json 的 mapx/mapy）
-                cv::Mat undistort_map_x_;
-                cv::Mat undistort_map_y_;
-                bool undistortion_enabled_ = false;
+                // Fast-DDS 发布：AI 推理+测距结果 → /AiObsParamMsg_topic，帧元数据 → /PictureInfoMsg_topic
+                std::shared_ptr<gorilla_rtps::Publisher> ai_obs_pub_;
+                std::shared_ptr<gorilla_rtps::Publisher> pic_info_pub_;
+                // 订阅 /OdomMsg_topic，缓存最近里程计用于与图像帧时间戳就近匹配
+                std::shared_ptr<gorilla_rtps::Subscriber<dds::OdomMsg>> mcu_odom_sub_;
+                std::deque<dds::OdomMsg> odom_deque_;
+                std::mutex odom_mutex_;
+                bool dds_enabled_ = false;
 #endif
 
                 video_common::FramerateController frame_rate_ctl_;

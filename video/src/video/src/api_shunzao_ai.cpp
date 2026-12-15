@@ -144,6 +144,7 @@ namespace ecovacs
         const size_t n = schedule_.size();
         int model_id = schedule_[cycle_index_];
         cycle_index_ = (cycle_index_ + 1) % n;
+        last_model_id_ = model_id;
 
         return shunzao_ai_run_interface(handle_, rgb, width, height, model_id);
     }
@@ -157,6 +158,7 @@ namespace ecovacs
             schedule_.clear();
             cycle_index_ = 0;
             total_fps_ = 0;
+            last_model_id_ = 0;
             ump_info("[ShunzaoAI] deinit");
         }
     }

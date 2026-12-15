@@ -1,0 +1,18 @@
+module dds
+{
+  // 里程计
+  struct OdomMsg
+  {
+    long long timestamp;            // 时间戳
+
+    float x;                        // x坐标
+    
+    float y;                        // y坐标
+    
+    float theta;                    // 偏航角(+-PI)
+    
+    float pitch;                    // 俯仰角(+-PI)
+    
+    float roll;                     // 翻滚角(+-PI)
+  };
+};

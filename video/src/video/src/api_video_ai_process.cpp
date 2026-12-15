@@ -1,12 +1,16 @@
 #include "api_video_ai_process.h"
 #include <chrono>
 #include <cmath>
+#include <algorithm>
 #if defined(AM311X_PLATFORM) || defined(AW_PLATFORM)
 #include "distance_detection/app_config.h"
 #include "distance_detection/simple_json.h"
 #include <opencv2/imgproc.hpp>
 #include <fstream>
 #include <cstring>
+#ifdef TCP_AI_IMAGE_TEST
+#include "client_conn.h"
+#endif
 #endif
 
 namespace ecovacs
@@ -73,13 +77,35 @@ namespace ecovacs
             ump_warn("[VideoAI] distance measurement init failed, distance disabled");
         }
 
-        // DDS 发布器初始化（失败不致命，降级为不发布）
-        ai_pub_ = std::make_unique<video::AiResultPublisher>();
-        if (!ai_pub_->init())
+        // Fast-DDS 收发初始化（失败不致命，降级为不发布）
+        if (!initDDS())
         {
-            ump_warn("[VideoAI] AiResultPublisher init failed, DDS publish disabled");
-            ai_pub_.reset();
+            ump_warn("[VideoAI] DDS init failed, AI result publish disabled");
+            dds_enabled_ = false;
         }
+
+#ifdef TCP_AI_IMAGE_TEST
+        // 调试：把每帧 AI 图像 + 检测测距结果通过 TCP（client_conn）发给上位机。
+        // client_conn.json 与 models.json 同目录（默认 /etc/conf/）。
+        // 先检查配置存在再 init，避免 client_conn::init 内部找不到配置时 exit(1) 终止主进程。
+        {
+            std::string cfg_dir;
+            auto slash = models_json_path.find_last_of('/');
+            cfg_dir = (slash == std::string::npos) ? "./" : models_json_path.substr(0, slash + 1);
+            std::string cc_cfg = cfg_dir + "client_conn.json";
+            std::ifstream cc_test(cc_cfg);
+            if (cc_test.is_open())
+            {
+                cc_test.close();
+                client_conn::init(cc_cfg);
+                ump_info("[VideoAI] client_conn TCP image test enabled: %s", cc_cfg.c_str());
+            }
+            else
+            {
+                ump_warn("[VideoAI] client_conn config not found (%s), TCP image test disabled", cc_cfg.c_str());
+            }
+        }
+#endif
 #endif
 
         // 用模型总帧率（sum of times）设置外层限帧，不硬编码
@@ -321,45 +347,7 @@ namespace ecovacs
         config_dir = (slash == std::string::npos) ? "./" : models_json_path.substr(0, slash + 1);
         std::string dist_config_path = config_dir + "distance_config.json";
 
-        // 1. 加载去畸变映射表（mapx / mapy，float32 二进制）
-        undistortion_enabled_ = false;
-        try
-        {
-            const SimpleJson config = SimpleJson::parseFile(dist_config_path);
-            const SimpleJson &settings = config["undistortion"];
-            if (settings.isObject() && settings["enabled"].isBool() && settings["enabled"].asBool())
-            {
-                int w = settings["width"].asInt();
-                int h = settings["height"].asInt();
-                if (w > 0 && h > 0)
-                {
-                    std::string mapx_path = config_dir + settings["mapx_path"].asString();
-                    std::string mapy_path = config_dir + settings["mapy_path"].asString();
-                    auto load_map = [&](const std::string &path) -> cv::Mat {
-                        std::ifstream f(path, std::ios::binary);
-                        if (!f) throw std::runtime_error("open " + path);
-                        std::vector<char> buf((std::istreambuf_iterator<char>(f)),
-                                               std::istreambuf_iterator<char>());
-                        if (buf.size() != static_cast<size_t>(w) * h * 4)
-                            throw std::runtime_error("size mismatch " + path);
-                        cv::Mat m(h, w, CV_32FC1);
-                        std::memcpy(m.data, buf.data(), buf.size());
-                        return m;
-                    };
-                    undistort_map_x_ = load_map(mapx_path);
-                    undistort_map_y_ = load_map(mapy_path);
-                    undistortion_enabled_ = true;
-                    ump_info("[VideoAI] undistortion maps loaded: %dx%d", w, h);
-                }
-            }
-        }
-        catch (const std::exception &e)
-        {
-            ump_error("[VideoAI] load undistortion maps failed: %s", e.what());
-            undistortion_enabled_ = false;
-        }
-
-        // 2. 初始化测距处理器
+        // 初始化测距处理器
         auto config = std::make_shared<AppConfig>();
         if (!config->loadFromJson(dist_config_path))
         {
@@ -370,7 +358,6 @@ namespace ecovacs
             if (p.empty() || p.front() == '/') return p;
             return config_dir + p;
         };
-        config->distance_table_path = resolve(config->distance_table_path);
         config->size_ranges_config = resolve(config->size_ranges_config);
         config->calib_intrix_path = resolve(config->calib_intrix_path);
         // 创建检测处理器实例
@@ -383,8 +370,7 @@ namespace ecovacs
         {
             ump_warn("[VideoAI] camera intrinsics load failed, camera coords unavailable");
         }
-        ump_info("[VideoAI] distance measurement initialized, undistortion=%s",
-                 undistortion_enabled_ ? "enabled" : "disabled");
+        ump_info("[VideoAI] distance measurement initialized");
         return true;
     }
 #endif
@@ -398,6 +384,11 @@ namespace ecovacs
         //   - AM311X 平台 AI 通路采集 RGB24（见 video_311x.json image_type=RGB）
         //   - 全志(AW)平台采集输出 NV12，需用 libyuv 转 RGB24 后再喂模型
 #if defined(AM311X_PLATFORM) || defined(AW_PLATFORM)
+        // 每帧发布 PictureInfoMsg（对齐 perip_ai_node：帧元数据 + 就近匹配的里程计）
+        if (dds_enabled_)
+        {
+            publishPictureInfo(frame->width(), frame->height(), frame->GetTimestamp());
+        }
         if (shunzao_ai_)
         {
             const int w = frame->width();
@@ -464,15 +455,45 @@ namespace ecovacs
                                      results[i].right_distance,
                                      results[i].length);
                         }
-                        // 发布本帧测距结果到 DDS（AiResultTopic），供下游订阅
-                        if (ai_pub_)
+                        // 发布本帧推理+测距结果到 DDS（/AiObsParamMsg_topic），对齐 perip_ai_node
+                        if (dds_enabled_)
                         {
-                            uint64_t ts_us = static_cast<uint64_t>(
-                                std::chrono::duration_cast<std::chrono::microseconds>(
-                                    std::chrono::system_clock::now().time_since_epoch())
-                                    .count());
-                            ai_pub_->publish(results, ts_us);
+                            int model_id = shunzao_ai_ ? shunzao_ai_->LastModelId() : 0;
+                            publishAiObs(results, frame->GetTimestamp(), model_id);
                         }
+#ifdef TCP_AI_IMAGE_TEST
+                        // 调试：把本帧 RGB 图像（缩 0.5x）+ 检测测距结果通过 TCP 发给上位机
+                        if (!results.empty())
+                        {
+                            cv::Mat rgb_mat(h, w, CV_8UC3, (void *)rgb);
+                            cv::Mat send_mat = rgb_mat.clone(); // 保证连续，规避 stride != width*3
+                            client_conn::ImageInfo info;
+                            info.model_id = 1;
+                            for (const auto &r : results)
+                            {
+                                if (!std::isfinite(r.physical_distance) || r.physical_distance <= 0)
+                                    continue;
+                                client_conn::ImageResult ir;
+                                ir.label = r.bbox_flag.box.label;
+                                ir.score = r.bbox_flag.box.score;
+                                ir.xmin = r.bbox_flag.box.xmin;
+                                ir.ymin = r.bbox_flag.box.ymin;
+                                ir.xmax = r.bbox_flag.box.xmax;
+                                ir.ymax = r.bbox_flag.box.ymax;
+                                ir.physical_distance = r.physical_distance;
+                                ir.left_distance = r.left_distance;
+                                ir.right_distance = r.right_distance;
+                                info.results.push_back(ir);
+                            }
+                            if (!info.results.empty())
+                            {
+                                cv::Mat resized;
+                                cv::resize(send_mat, resized, cv::Size(), 0.5, 0.5);
+                                client_conn::sendImage(resized);
+                                client_conn::sendImageInfo(info);
+                            }
+                        }
+#endif
                     }
                     else
                     {
@@ -501,6 +522,172 @@ namespace ecovacs
         publishToIceoryx(frame);
 #endif
     }
+
+#if defined(AM311X_PLATFORM) || defined(AW_PLATFORM)
+    // ---- Fast-DDS：移植 perip_ai_node (ImageTransfer) 的收发模式 ----
+    //   pub /PictureInfoMsg_topic + /AiObsParamMsg_topic，sub /OdomMsg_topic，
+    //   用图像帧 V4L2 时间戳(ms)与里程计就近匹配，逐字段对齐 perip_ai_node。
+    bool VideoAI::initDDS()
+    {
+        try
+        {
+            pic_info_pub_ = std::make_shared<gorilla_rtps::Publisher>(
+                "/PictureInfoMsg_topic", new dds::PictureInfoMsgPubSubType());
+            ai_obs_pub_ = std::make_shared<gorilla_rtps::Publisher>(
+                "/AiObsParamMsg_topic", new dds::AiObsParamMsgPubSubType());
+            auto cb = std::bind(&VideoAI::odomMsgCallback, this, std::placeholders::_1);
+            mcu_odom_sub_ = std::make_shared<gorilla_rtps::Subscriber<dds::OdomMsg>>(
+                "/OdomMsg_topic", cb, new dds::OdomMsgPubSubType());
+        }
+        catch (const std::exception &e)
+        {
+            ump_error("[VideoAI] DDS init exception: %s", e.what());
+            mcu_odom_sub_.reset();
+            ai_obs_pub_.reset();
+            pic_info_pub_.reset();
+            dds_enabled_ = false;
+            return false;
+        }
+        dds_enabled_ = true;
+        ump_info("[VideoAI] DDS ready: pub /PictureInfoMsg_topic + /AiObsParamMsg_topic, sub /OdomMsg_topic");
+        return true;
+    }
+
+    void VideoAI::deinitDDS()
+    {
+        // 先释放 subscriber：其析构会 stop 并 join worker 线程（vendored 补丁），
+        // 必须在 VideoAI 其它成员释放前完成，避免回调访问已释放对象。
+        mcu_odom_sub_.reset();
+        ai_obs_pub_.reset();
+        pic_info_pub_.reset();
+        {
+            std::lock_guard<std::mutex> lk(odom_mutex_);
+            odom_deque_.clear();
+        }
+        dds_enabled_ = false;
+    }
+
+    void VideoAI::odomMsgCallback(const dds::OdomMsg &msg)
+    {
+        std::lock_guard<std::mutex> lk(odom_mutex_);
+        if (odom_deque_.size() < 40)
+            odom_deque_.push_back(msg);
+        else
+        {
+            odom_deque_.pop_front();
+            odom_deque_.push_back(msg);
+        }
+    }
+
+    bool VideoAI::matchNearestOdom(uint64_t frame_ts_ms, dds::OdomMsg &out)
+    {
+        std::deque<dds::OdomMsg> tmp;
+        {
+            std::lock_guard<std::mutex> lk(odom_mutex_);
+            if (odom_deque_.empty())
+                return false;
+            tmp = odom_deque_;
+        }
+        // 采集通路未设置时间戳时退化取最新一条
+        if (frame_ts_ms == 0)
+        {
+            out = tmp.back();
+            return true;
+        }
+        auto it = std::lower_bound(tmp.begin(), tmp.end(), frame_ts_ms,
+                                   [](const dds::OdomMsg &msg, uint64_t ts)
+                                   { return msg.timestamp() < ts; });
+        if (it == tmp.begin())
+        {
+            out = *it;
+            return true;
+        }
+        if (it == tmp.end())
+        {
+            out = tmp.back();
+            return true;
+        }
+        auto prev = std::prev(it);
+        if (frame_ts_ms - prev->timestamp() <= it->timestamp() - frame_ts_ms)
+            out = *prev;
+        else
+            out = *it;
+        return true;
+    }
+
+    void VideoAI::publishPictureInfo(int w, int h, uint64_t frame_ts_ms)
+    {
+        // 对齐 perip_ai_node：忽略匹配返回值；暂无里程计时 cur_odom 保持默认(全 0)，照样发布。
+        dds::OdomMsg cur_odom;
+        matchNearestOdom(frame_ts_ms, cur_odom);
+
+        dds::PictureInfoMsg pubPicInfo;
+        pubPicInfo.time() = cur_odom.timestamp();
+        pubPicInfo.pitch() = cur_odom.pitch();
+        pubPicInfo.roll() = cur_odom.roll();
+        pubPicInfo.odom().x() = cur_odom.x();
+        pubPicInfo.odom().y() = cur_odom.y();
+        pubPicInfo.odom().theta() = cur_odom.theta();
+        pubPicInfo.height() = static_cast<uint16_t>(h);
+        pubPicInfo.width() = static_cast<uint16_t>(w);
+        pic_info_pub_->publish(&pubPicInfo);
+    }
+
+    void VideoAI::publishAiObs(const std::vector<DetectionResult> &results,
+                               uint64_t frame_ts_ms, int model_id)
+    {
+        // 对齐 perip_ai_node：忽略匹配返回值；暂无里程计时 cur_odom 保持默认(全 0)，照样发布。
+        dds::OdomMsg cur_odom;
+        matchNearestOdom(frame_ts_ms, cur_odom);
+
+        dds::AiObsParamMsg aiObsMsg;
+        aiObsMsg.timestamp() = cur_odom.timestamp();
+        aiObsMsg.pose().x() = cur_odom.x();
+        aiObsMsg.pose().y() = cur_odom.y();
+        aiObsMsg.pose().theta() = cur_odom.theta();
+
+        dds::AiObsParam aiObsParam;  // 模型 1/3/5：框目标
+        dds::AiObsParam wireParam;   // 模型 2：线/线缆，走 contour（聚合为单条 AiObsParam）
+        bool has_wire = false;
+        for (const auto &result : results)
+        {
+            // 仅发布有效测距目标：相机坐标 z>0（对齐 perip_ai_node 过滤）
+            if (!(result.camera_coords.bottom_right.z > 0))
+                continue;
+
+            if (model_id == 2)
+            {
+                wireParam.aiModeType() = static_cast<uint8_t>(model_id);
+                wireParam.obsType() = static_cast<uint8_t>(result.bbox_flag.box.label);
+                wireParam.score() = result.bbox_flag.box.score;
+                dds::Coor3f contour;
+                contour.x() = static_cast<float>(result.camera_coords.bottom_left.x / 100.0);
+                contour.y() = static_cast<float>(result.camera_coords.bottom_left.y / 100.0);
+                contour.z() = static_cast<float>(result.camera_coords.bottom_left.z / 100.0);
+                wireParam.contour().push_back(std::move(contour));
+                has_wire = true;
+            }
+            else
+            {
+                aiObsParam.aiModeType() = static_cast<uint8_t>(model_id);
+                aiObsParam.obsType() = static_cast<uint8_t>(result.bbox_flag.box.label);
+                aiObsParam.score() = result.bbox_flag.box.score;
+                aiObsParam.leftCoor().x() = static_cast<float>(result.camera_coords.bottom_left.x / 100.0);
+                aiObsParam.leftCoor().y() = static_cast<float>(result.camera_coords.bottom_left.y / 100.0);
+                aiObsParam.leftCoor().z() = static_cast<float>(result.camera_coords.bottom_left.z / 100.0);
+                aiObsParam.rightCoor().x() = static_cast<float>(result.camera_coords.bottom_right.x / 100.0);
+                aiObsParam.rightCoor().y() = static_cast<float>(result.camera_coords.bottom_right.y / 100.0);
+                aiObsParam.rightCoor().z() = static_cast<float>(result.camera_coords.bottom_right.z / 100.0);
+                aiObsMsg.aiObsInfo().push_back(std::move(aiObsParam));
+            }
+        }
+        if (has_wire)
+            aiObsMsg.aiObsInfo().push_back(std::move(wireParam));
+
+        if (!aiObsMsg.aiObsInfo().empty())
+            ai_obs_pub_->publish(&aiObsMsg);
+    }
+#endif
 
     bool VideoAI::VideoAIProcess()
     {
@@ -613,12 +800,16 @@ namespace ecovacs
         jpeg_inited_ = false;
 #endif
 
+#ifdef TCP_AI_IMAGE_TEST
+        client_conn::stop();
+#endif
+
 #ifdef ENABLE_ICEORYX
         iceoryx_publisher_.reset();
 #endif
 
 #if defined(AM311X_PLATFORM) || defined(AW_PLATFORM)
-        ai_pub_.reset();
+        deinitDDS();  // 先停 OdomMsg 订阅线程，再释放发布器
         shunzao_ai_.reset();
 #endif
 

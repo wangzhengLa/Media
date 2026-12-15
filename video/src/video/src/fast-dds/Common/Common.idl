@@ -1,0 +1,487 @@
+module dds
+{
+  //////////////////////////////// 坐标 //////////////////////////////////////
+	// 二维整型坐标点
+	struct Coor2i
+	{
+		long  x;		// x坐标
+
+		long  y;		// y坐标
+	};
+
+	// 二维浮点型坐标点
+	struct Coor2f
+	{
+		float  x;		// x坐标
+
+		float  y;		// y坐标
+	};
+
+	// 三维整型坐标点
+	struct Coor3i
+	{
+		long  x;		// x坐标
+
+		long  y;		// y坐标
+
+    long  z;    // z坐标
+	};
+
+	// 三维浮点型坐标点
+	struct Coor3f
+	{
+		float  x;		// x坐标
+
+		float  y;		// y坐标
+
+    float  z;    // z坐标
+	};
+
+	// 二维整型位姿
+	struct Pose2i
+	{
+		long  x;			// x坐标
+
+		long  y;			// y坐标
+
+		long theta;	  // 角度
+	};
+
+  	// 二维浮点型位姿
+	struct Pose2f
+	{
+		float x;			// x坐标
+
+		float y;			// y坐标
+
+		float theta;	// 弧度
+	};
+
+	// 二维整型多边形
+	struct Polygon2i
+	{
+    octet id;                     // 多边形id
+
+		sequence<Coor2i> coors;       // 多个二维整型点
+	};
+
+	// 二维浮点型多边形
+	struct Polygon2f
+	{
+    octet id;                     // 多边形id
+
+		sequence<Coor2f> coors;       // 多个二维浮点型点
+	};
+
+  // 三维整型多边形
+	struct Polygon3i
+	{
+    octet id;                     // 多边形id
+
+		sequence<Coor3i> coors;       // 多个三维整型点
+	};
+
+	// 三维浮点型多边形
+	struct Polygon3f
+	{
+    octet id;                     // 多边形id
+
+		sequence<Coor3f> coors;       // 多个三维浮点型点
+	};
+
+  //////////////////////////////// AI //////////////////////////////////////
+
+  // Ai地面障碍物类型 No Use
+  struct AiObsType
+  {
+    // 0 垃圾桶
+    // 1 布类
+    // 2 地毯
+    // 3 鞋子
+    // 4 电线
+    // 5 滑轨
+    // 6 轮子
+    // 7 底座
+    // 8 体重秤
+    // 9 猫砂盆
+    // 10 杯状碗
+    // 11 碗状碗
+    // 12 大窝棚
+    // 13 小窝棚
+    // 14 粪便
+    octet type;                   // 地面障碍物类型
+  };
+
+  // Ai高精度电线类型 No Use
+  struct AiCableType
+  {
+    // 0 电线
+    octet type;                   // 电线类型
+  };
+  
+  // Ai家具类型 No Use
+  struct AiFurnType
+  {
+    // TODO
+    // 0 未设置
+    // 1 双人床
+    // 2 单人床
+    // 3 电视柜
+    // 4 多人沙发
+    // 5 双人沙发
+    // 6 单人沙发
+    // 7 左长组合沙发
+    // 8 右长组合沙发
+    // 9 餐桌椅
+    // 10 方桌
+    // 11 茶几
+    // 12 鞋架
+    // 13 衣柜
+    // 14 床头柜
+    // 15 开放式猫厕所
+    // 16 封闭式猫厕所
+    // 17 宠物窝
+    // 18 宠物餐食区
+    // 19 落地镜
+    // 20 猫爬架   
+    octet type;                   // 家具类型
+  };
+
+  struct AiObsParam
+  {
+    // 1 地面障碍物
+    // 2 高精度电线
+    octet aiModeType;                       // Ai识别模型类型
+
+	  // # 地面障碍物:  aiModeType 1
+	  // 0 垃圾桶
+	  // 1 布类
+	  // 2 地毯
+	  // 3 鞋子
+	  // 4 电线
+	  // 5 滑轨
+	  // 6 轮子
+	  // 7 底座
+	  // 8 体重秤
+	  // 9 猫砂盆
+	  // 10 杯状碗
+	  // 11 碗状碗
+	  // 12 大窝棚
+	  // 13 小窝棚
+	  // 14 粪便
+	  // # 高精度电线:  aiModeType 2
+	  //  0 电线
+    octet obsType;                        // Ai识别物体类型
+
+    Coor3f leftCoor;                      // 左下坐标点（m）
+    
+    Coor3f rightCoor;                     // 右下坐标点（m）
+
+    float score;                          // 得分
+    
+    sequence<Coor3f> contour;             // 物体轮廓（m）
+  };
+
+  //////////////////////////////// 区域 //////////////////////////////////////
+
+  // 单个禁区信息
+  struct FbdZoneInfo
+  {
+    octet id;                   // 禁区id
+
+    // #1 扫拖禁区
+    // #2 拖地禁区
+    // #3 卡困区域
+    // #4 隐藏区域
+    octet type;                 // 禁区类型
+
+    sequence<Coor2i> coors;     // 禁区坐标
+
+    // (0x00      未闭合折线)
+    // (0x01      闭合多边形)
+    octet isClose;            // 是否首尾闭合
+  };
+
+  // 地面材质
+  struct GroundInfo
+  {
+    octet id;                   // 区域id
+
+    // 0      未设置
+    // 1      瓷砖
+    // 2      纵向地板
+    // 3      沿纵向地板清洁  
+    // 4      横向地板
+    // 5      沿横向地板清洁
+    // 6      鹅卵石
+    // 7      大理石
+    // 8      其他材质
+    octet type;                 // 地面类型
+  };
+
+  // 单个家具信息
+  struct FurnZoneInfo
+  {
+    octet id;                   // 家具id
+
+    unsigned short type;        // 家具类型
+
+    sequence<Coor2i> coors;     // 家具多边形轮廓
+  };
+
+  // 地毯信息
+  struct CarpetInfo
+  {
+    octet id;                   // 地毯id
+
+    sequence<Coor2i> coors;     // 地毯区域
+
+    // 1     自适应地毯
+    // 2     躲避地毯
+    // 3     穿越地毯
+    // 4     忽略地毯
+    octet strategy;             // 地毯清洁策略
+
+    // (0x01      开)
+    // (0x02      关)
+    octet press;                // 地毯增压
+
+    // (0x01      开)
+    // (0x02      关)
+    octet cleanTwice;           // 地毯井字清扫两次
+    
+    // (0x01      开)
+    // (0x02      关)
+    octet priorClean;           // 地毯优先清扫
+  };
+
+  // 单个台阶信息
+  struct StepInfo
+  {
+    octet id;                   // 台阶id
+
+    octet type;                 // 台阶类型
+
+    sequence<Coor2i> coors;     // 台阶多边形轮廓
+  };  
+
+  //////////////////////////////// 电机控制 //////////////////////////////////////
+
+  // 水量吸力档位
+  struct WaterSuctionGear
+  {
+    // 0 保持当前 
+    // 1 关闭 
+    // 2 低 
+    // 3 中 
+    // 4 高 
+    // 5 超高
+    octet water;          // 水量
+
+    // 0 保持当前 
+    // 1 关闭 
+    // 2 低 
+    // 3 中 
+    // 4 高 
+    // 5 超高
+    octet suction;        // 吸力
+  };
+
+  // 边刷信息
+  struct SideBrushInfo
+  {
+    // 0 保持当前 
+    // 1 关闭 
+    // 2 低 
+    // 3 中 
+    // 4 高 
+    octet gear;           // 档位
+
+    // 0 保持当前 
+    // 1 上升 
+    // 2 下降
+    octet upDown;         // 上升下降
+
+    // 0 保持当前 
+    // 1 伸长
+    // 2 缩回
+    octet extendRetract;  // 伸缩
+  };
+  
+  // 抹盘信息
+  struct RugInfo
+  {
+    // 0 保持当前 
+    // 1 关闭 
+    // 2 低 
+    // 3 中 
+    // 4 高 
+    octet gear;           // 档位
+
+    // 0 保持当前 
+    // 1 上升 
+    // 2 下降
+    octet upDown;         // 上升下降
+
+    // 0 保持当前 
+    // 1 伸长
+    // 2 缩回
+    octet extendRetract;  // 伸缩
+  };
+
+  // 滚刷信息
+  struct RollBrushInfo
+  {
+    // 0 保持当前 
+    // 1 关闭 
+    // 2 低 
+    // 3 中 
+    // 4 高 
+    octet gear;           // 档位
+
+    // 0 保持当前 
+    // 1 上升 
+    // 2 下降
+    octet upDown;         // 上升下降
+  };
+
+  //////////////////////////////// 区域参数 //////////////////////////////////////
+
+  // 单个区域清扫参数
+  struct ZoneCleanParam
+  {
+    octet id;                   // 区域id
+
+    string name;                // 区域名称，可空
+
+    // 0 未设置
+    // 1 房间
+    // 2 自定义框
+    // 3 家具
+    octet type;                 // 区域类型
+
+    AiFurnType furnType;        // 家具类型
+
+    // 0 未设定模式
+    // 1 扫拖一体
+    // 2 仅扫模式
+    // 3 仅拖模式
+    // 4 先扫后拖
+    octet cleanMode;            // 清扫模式
+
+    octet cleanFreq;            // 清扫次数
+
+    // (0x00      不精拖)
+    // (0x01      精拖)
+    octet fineMop;              // 是否精拖
+
+    sequence<Coor2i> coors;     // 区域轮廓，如果是房间的话可以为空
+
+    WaterSuctionGear gear;      // 水量吸力
+  };
+
+  // 单个区域简短的清扫参数
+  struct ZoneCleanBriefParam
+  {
+    octet id;                   // 区域id
+
+    string name;                // 区域名称，可空
+
+    // 0 未设置
+    // 1 房间(选区)
+    // 2 自定义框(划区)
+    // 3 家具
+    // 4 自定义点(定点)
+    // 5 加扫
+    octet type;                 // 区域类型
+
+    AiFurnType furnType;        // 家具类型
+
+    sequence<Coor2i> coors;     // 区域轮廓，如果是房间的话可以为空
+  };
+
+  // 个性化多区域清扫参数
+  struct IndividualZonesParam
+  {
+    sequence<ZoneCleanParam> zones;       // 区域参数列表
+
+    sequence<octet> ids;                  // 区域清扫id顺序列表，可空, 可仅设置部分区域
+     
+    // 0 未设置
+    // 1 选区清扫
+    // 2 划区清扫
+    // 3 家具
+    // 4 定点清扫
+    sequence<octet> types;                // 区域清扫type顺序，与ids大小对应, 加上后支持对区域、自定义、家具等进行排序
+  };
+
+  //////////////////////////////// 地图 //////////////////////////////////////
+
+  // 地图信息
+  struct MapInfo
+  {
+    octet id;                           // 地图id
+
+		unsigned short height;              // 地图高度，对应y长度
+
+		unsigned short width;               // 地图宽度，对应x长度
+
+    unsigned short left;                // 地图左测边界，对应x坐标
+
+    unsigned short top;                 // 地图上测边界，对应y坐标
+
+    // 后续地图像素值根据App需求进行修改
+    //(0x00      可清扫) 
+    //(0x01      障碍) 
+    //(0x03      未知区域)
+    //(4 -- 255  分区标识)
+		sequence<octet>   pixels;           // 地图像素值
+    
+    //(0x00      未分区) 
+    //(0x01      有分区) 
+    octet hasAreaSeg;                   // 是否存在分区
+  };
+
+  // Mi地图信息
+  struct MiMapInfo
+  {
+    octet id;                           // 地图id
+
+    long long time;                     // 地图生成时间
+
+		unsigned short height;              // 地图高度，对应y长度
+
+		unsigned short width;               // 地图宽度，对应x长度
+
+    unsigned short left;                // 地图左测边界，对应x坐标
+
+    unsigned short top;                 // 地图上测边界，对应y坐标
+
+    //(0x00      可清扫) 
+    //(0x01      障碍) 
+    //(0x02      未知区域)
+    //(3 -- 255  分区标识)
+		sequence<octet>   pixels;           // 地图像素值
+    
+    //(0x00      未分区) 
+    //(0x01      有分区) 
+    octet hasAreaSeg;                   // 是否存在分区
+
+    //(0x00      未保存) 
+    //(0x01      已保存) 
+    octet save;                         // 地图是否保存
+
+    Pose2i chargePose;                  // 充电桩位姿
+
+    sequence<FbdZoneInfo> fbdzones;     // 禁区、虚拟墙
+
+    sequence<CarpetInfo> carpetzones;   // 地毯信息
+
+    sequence<FurnZoneInfo> furnzones;   // 家具信息
+
+    sequence<GroundInfo> groundzones;   // 地面材质
+
+    sequence<StepInfo> stepzones;       // 台阶信息
+  };
+
+};

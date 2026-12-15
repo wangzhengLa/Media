@@ -4,7 +4,7 @@
             "name": "yolov8s_640x480end_mr536_split_uint8_x536.nb",
             "id": 1,
             "times": 6,
-            "filepath": "./yolov8s_640x480end_mr536_split_uint8_x536.nb",
+            "filepath": "/etc/conf/model/yolov8s_640x480end_mr536_split_uint8_x536.nb",
             "config": {
                 "score_threshold": 0.3,
                 "nms_threshold": 0.7,
@@ -17,7 +17,7 @@
             "name":"yolov8n_640x480_end2end_uint8_x536",
             "id":3,
             "times":3,
-            "filepath":"./yolov8n_640x480_end2end_uint8_x536.nb",
+            "filepath":"/etc/conf/model/yolov8n_640x480_end2end_uint8_x536.nb",
             "config":{
                 "score_threshold":0.3,
                 "nms_threshold":0.7,

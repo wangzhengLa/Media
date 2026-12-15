@@ -1,12 +1,8 @@
 {
   "size_ranges_config": "size_ranges.json",
-  "distance_table_path": "distance_table",
+  "distance_table_path": "",
   "calib_intrix_path": "calib_intrix_new.json",
-  "undistortion": {
-    "enabled": true,
-    "mode": "points",
-    "mapx_path": "mapx_640x480",
-    "mapy_path": "mapy_640x480",
+  "image_size": {
     "width": 640,
     "height": 480
   },
@@ -15,28 +11,21 @@
     "max": 640
   },
   "imgy_range": {
-    "min": 240,
+    "min": 0,
     "max": 480
   },
   "X_MIN": 0,
   "X_MAX": 70,
   "Y_MIN": -125,
   "Y_MAX": 125,
-  "class_names": [
-    "trash_can",
-    "cloth",
-    "rug",
-    "shoes",
-    "wire",
-    "rail",
-    "wheels",
-    "seat_base",
-    "scales",
-    "sandbasin",
-    "bei_bowl",
-    "wan_bowl",
-    "big_shack",
-    "sml_shack",
-    "shit"
-  ]
+  "camera_extrinsics": {
+    "height_cm": 5.023,
+    "pitch_deg": 2.022,
+    "roll_deg": -0.657,
+    "yaw_deg": 0.073,
+    "z_offset_cm": 0.782,
+    "distance_mode": "forward",
+    "already_undistorted": false,
+    "max_distance_cm": 70
+  }
 }

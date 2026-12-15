@@ -1,0 +1,19 @@
+#include "../../../Common/Common.idl"
+module dds
+{
+  // 图片消息
+  struct PictureInfoMsg
+  {
+    unsigned long long time;  // 图片时间戳 
+
+    unsigned short height;    // 图片高度
+
+    unsigned short width;     // 图片宽度
+
+    Pose2f odom;              // 里程计（米）和yaw角（弧度）
+
+    float pitch;              // pitch角（弧度）
+
+    float roll;               // roll角（弧度）
+  };
+};

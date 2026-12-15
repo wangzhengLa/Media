@@ -1,0 +1,12 @@
+#include "../../../Common/Common.idl"
+module dds
+{
+  struct AiObsParamMsg
+  {
+    unsigned long long timestamp;         // 时间戳
+
+    Pose2f pose;                          // 码盘位置（m）+yaw（弧度）
+    
+    sequence<AiObsParam> aiObsInfo;       // ai识别到的障碍物信息
+  };
+};

@@ -40,6 +40,9 @@ option(ENABLE_LIVE555 "enable live555 RTSP push (src/rtsp wrapper + live555 .a)"
 option(ENABLE_RTSP_SERVER "enable xop RTSP server push (librtsp_server.so)" OFF)
 option(ENABLE_MP4_RECORD "enable mp4 video recording" OFF)
 option(ENABLE_WEBRTC "enable official transport-only trimmed WebRTC push" OFF)
+# 调试开关：把每帧 AI 图像和检测测距结果通过 TCP（client_conn）发给上位机。
+# 默认关闭，仅 am311x/aw（有 AI 推理）平台可用。开启时需在 /etc/conf/ 放 client_conn.json。
+option(ENABLE_TCP_AI_IMAGE_TEST "enable TCP image+AI-result send via client_conn (debug only)" OFF)
 
 if(ENABLE_LIVE555 AND ENABLE_RTSP_SERVER)
     message(FATAL_ERROR "ENABLE_LIVE555 and ENABLE_RTSP_SERVER are mutually exclusive: "
@@ -236,9 +239,10 @@ endif()
 # ============================================================================
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include/ros2)
-# DDS 生成代码头文件（AIResult*.h）在 include/dds
+# Fast-DDS：gorilla_rtps 封装头在 src/fast-dds/include，生成消息头在 src/fast-dds/msg2s
 if(USE_AM311X_PLATFORM OR USE_AW_PLATFORM)
-    include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include/dds)
+    include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/fast-dds/include)
+    include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/fast-dds/msg2s)
 endif()
 
 # RK AIQ 头文件（仅当 ISP 启用且 RK 平台时）
@@ -467,12 +471,39 @@ endif()
 if(USE_AM311X_PLATFORM OR USE_AW_PLATFORM)
     list(APPEND VIDEO_SOURCES
         src/api_shunzao_ai.cpp
-        # DDS 发布 AI 测距结果（生成代码 + 发布器封装）
-        src/dds/AIResult.cxx
-        src/dds/AIResultPubSubTypes.cxx
-        src/dds/ai_result_publisher.cpp
+        # Fast-DDS 生成代码（Common + AiObsParamMsg + PictureInfo + OdomMsg），
+        # 相对 include 层级已保留（msg2s/* ↔ Common），发布逻辑在 api_video_ai_process.cpp。
+        src/fast-dds/Common/Common.cxx
+        src/fast-dds/Common/CommonPubSubTypes.cxx
+        src/fast-dds/msg2s/perip_ai/AiObsParamMsg/AiObsParamMsg.cxx
+        src/fast-dds/msg2s/perip_ai/AiObsParamMsg/AiObsParamMsgPubSubTypes.cxx
+        src/fast-dds/msg2s/perip_ai/PictureInfo/PictureInfo.cxx
+        src/fast-dds/msg2s/perip_ai/PictureInfo/PictureInfoPubSubTypes.cxx
+        src/fast-dds/msg2s/perip_mcu/OdomMsg/OdomMsg.cxx
+        src/fast-dds/msg2s/perip_mcu/OdomMsg/OdomMsgPubSubTypes.cxx
     )
     message(STATUS "shunzao AI: ON (${PLATFORM_NAME})")
+
+    # TCP 图像+检测结果透传（调试用）：client_conn 模块自带头/源，放在 src/client_conn/。
+    # 仅依赖 OpenCV / nlohmann(json，header-only) / pthread，ubuild 均已具备；
+    # 其自带 log.h 已去除对 file_operation(fop::LogBase) 的依赖，改自包含轻量日志。
+    if(ENABLE_TCP_AI_IMAGE_TEST)
+        add_definitions(-DTCP_AI_IMAGE_TEST)
+        # 放在第三方 include 之后追加，避免 client_conn/log.h 遮蔽工程自身的 log.h
+        include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/client_conn)
+        list(APPEND VIDEO_SOURCES
+            src/client_conn/Buffer.cc
+            src/client_conn/ConnManager.cc
+            src/client_conn/Interface.cc
+            src/client_conn/Poll.cc
+            src/client_conn/TcpTransport.cc
+            src/client_conn/client_conn.cc
+            src/client_conn/log.cc
+        )
+        message(STATUS "TCP AI image test: ON (client_conn)")
+    else()
+        message(STATUS "TCP AI image test: OFF")
+    endif()
 else()
     message(STATUS "shunzao AI: OFF (not am311x/aw platform)")
 endif()
@@ -649,14 +680,29 @@ foreach(lib ${ALL_LIBS})
     target_link_libraries(video ${lib})
 endforeach()
 
-# DDS 订阅验证程序（独立可执行文件，不链接进 video，板端与 video 同跑验证）
+# ----------------------------------------------------------------------------
+# ai_result_receiver：独立的 DDS 接收端探针进程（板端验证用）。
+#   只订阅 video 发布的 /AiObsParamMsg_topic 与 /PictureInfoMsg_topic，
+#   不订阅 /OdomMsg_topic；与发布侧解耦，可在设备上独立运行抓包验证。
+#   复用全局 include（src/fast-dds/include、src/fast-dds/msg2s）和已找到的
+#   fastrtps/fastcdr imported target（接口宏 FASTRTPS_DYN_LINK 等自动传播）。
 if(USE_AM311X_PLATFORM OR USE_AW_PLATFORM)
-    add_executable(ai_result_subscriber
-        src/dds/ai_result_subscriber.cpp
-        src/dds/AIResult.cxx
-        src/dds/AIResultPubSubTypes.cxx
+    set(AI_RESULT_RECEIVER_SOURCES
+        src/ai_result_receiver.cpp
+        # 接收端只用到 AiObsParamMsg + PictureInfo（二者共用 Common），不需要 OdomMsg
+        src/fast-dds/Common/Common.cxx
+        src/fast-dds/Common/CommonPubSubTypes.cxx
+        src/fast-dds/msg2s/perip_ai/AiObsParamMsg/AiObsParamMsg.cxx
+        src/fast-dds/msg2s/perip_ai/AiObsParamMsg/AiObsParamMsgPubSubTypes.cxx
+        src/fast-dds/msg2s/perip_ai/PictureInfo/PictureInfo.cxx
+        src/fast-dds/msg2s/perip_ai/PictureInfo/PictureInfoPubSubTypes.cxx
     )
-    target_link_libraries(ai_result_subscriber fastrtps fastcdr)
+    add_executable(ai_result_receiver ${AI_RESULT_RECEIVER_SOURCES})
+    target_link_libraries(ai_result_receiver fastrtps fastcdr pthread)
+    install(TARGETS ai_result_receiver
+        RUNTIME DESTINATION ${CMAKE_INSTALL_PREFIX}/usr/bin
+    )
+    message(STATUS "ai_result_receiver: ON (DDS subscriber probe, installed to usr/bin)")
 endif()
 
 # ============================================================================
@@ -680,7 +726,7 @@ install(DIRECTORY ${CMAKE_SOURCE_DIR}/conf
     PATTERN "*.toml"
 )
 # AI 模型配置安装到 /etc/conf/models.json（按平台选择对应的配置文件）。
-# 模型文件（*.bin/*.config/*.nb）较大，不打包进 rootfs，通过 adb 推送到板端 /etc/conf/model/。
+# 模型文件（*.bin/*.config）打包进 rootfs /etc/conf/model/；各平台把对应模型放入 conf/model/ 即可。
 if(USE_AM311X_PLATFORM)
     install(FILES ${CMAKE_SOURCE_DIR}/conf/models_am311x.json
         DESTINATION ${CMAKE_INSTALL_PREFIX}/etc/conf
@@ -692,15 +738,26 @@ elseif(USE_AW_PLATFORM)
         RENAME models.json
     )
 endif()
+# AI 模型文件目录安装到 /etc/conf/model/（am311x/mr536 共用路径，按平台放入对应模型文件）
+if(USE_AM311X_PLATFORM OR USE_AW_PLATFORM)
+    install(DIRECTORY ${CMAKE_SOURCE_DIR}/conf/model
+        DESTINATION ${CMAKE_INSTALL_PREFIX}/etc/conf
+    )
+endif()
 # 测距配置文件（am311x 与 mr536 共用）：distance_config.json 及标定数据
 if(USE_AM311X_PLATFORM OR USE_AW_PLATFORM)
     install(FILES
         ${CMAKE_SOURCE_DIR}/conf/distance_config.json
-        ${CMAKE_SOURCE_DIR}/conf/distance_table
         ${CMAKE_SOURCE_DIR}/conf/size_ranges.json
         ${CMAKE_SOURCE_DIR}/conf/calib_intrix_new.json
-        ${CMAKE_SOURCE_DIR}/conf/mapx_640x480
-        ${CMAKE_SOURCE_DIR}/conf/mapy_640x480
+        DESTINATION ${CMAKE_INSTALL_PREFIX}/etc/conf
+    )
+endif()
+
+# client_conn 配置文件（仅 TCP_AI_IMAGE_TEST 调试用）：存在才安装，避免缺失导致构建失败。
+# 运行时由 VideoAI::Init 从 models.json 同目录读取，默认 /etc/conf/client_conn.json。
+if(ENABLE_TCP_AI_IMAGE_TEST AND EXISTS ${CMAKE_SOURCE_DIR}/conf/client_conn.json)
+    install(FILES ${CMAKE_SOURCE_DIR}/conf/client_conn.json
         DESTINATION ${CMAKE_INSTALL_PREFIX}/etc/conf
     )
 endif()
@@ -762,11 +819,8 @@ install(FILES
     DESTINATION ${CMAKE_INSTALL_PREFIX}/usr/lib
 )
 
-# DDS 订阅程序 + Fast-DDS 运行时库安装到 rootfs（video / subscriber 运行时 DT_NEEDED 依赖）
+# Fast-DDS 运行时库安装到 rootfs（video 运行时 DT_NEEDED 依赖）
 if(USE_AM311X_PLATFORM OR USE_AW_PLATFORM)
-    install(TARGETS ai_result_subscriber
-        RUNTIME DESTINATION ${CMAKE_INSTALL_PREFIX}/usr/bin
-    )
     install(DIRECTORY ${THIRD_PARTY_BASE}/Fast-DDS/install/root/usr/lib/
         DESTINATION ${CMAKE_INSTALL_PREFIX}/usr/lib FILES_MATCHING PATTERN "*.so*")
     install(DIRECTORY ${THIRD_PARTY_BASE}/Fast-CDR/install/root/usr/lib/
